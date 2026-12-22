@@ -455,6 +455,13 @@ async fn the_summary_of_a_large_change_is_short_and_says_so() {
     assert!(summary.contains("more line(s) of this diff are not shown"));
     assert_eq!(files.text("a.txt").unwrap(), "line 1\nline 100000\n");
 
+    // The numbers of empty lines take space too.
+    let rows = "+\n".repeat(50_000);
+    let summary = apply(&files, &store, &format!("[empty.txt#NEW]\nPUT <1:\n{rows}"))
+        .await
+        .unwrap();
+    assert!(summary.len() < 200 * 1024, "{}", summary.len());
+
     // Lines that the summary left out were not seen.
     let long = "y".repeat(100 * 1024);
     let files = MemoryFiles::new(&[("long.txt", &format!("a\n{long}\nb\n"))]);

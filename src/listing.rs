@@ -10,8 +10,9 @@ pub(crate) const MAX_LISTED_BYTES: usize = 64 * 1024;
 
 /// Append the `wanted` lines (1-indexed) as `N:TEXT`, with `…` where lines are left out.
 ///
-/// Every line begins with what `marker` returns for it. The text is taken from `budget`. Returns
-/// the lines that were written, which are all of `wanted` unless the budget ran out.
+/// Every line begins with what `marker` returns for it. The text and the numbers are taken from
+/// `budget`, because a file can have millions of empty lines. Returns the lines that were written,
+/// which are all of `wanted` unless the budget ran out.
 pub(crate) fn push_numbered_lines(
     out: &mut String,
     lines: &[&str],
@@ -31,7 +32,10 @@ pub(crate) fn push_numbered_lines(
         if previous.is_some_and(|previous| number > previous.saturating_add(1)) {
             out.push_str("\n…");
         }
-        let Some(left) = budget.checked_sub(text.len()) else {
+        let start = out.len();
+        push_fmt(out, format_args!("\n{}{number}:{text}", marker(number)));
+        let Some(left) = budget.checked_sub(out.len().saturating_sub(start)) else {
+            out.truncate(start);
             push_fmt(
                 out,
                 format_args!(
@@ -42,7 +46,6 @@ pub(crate) fn push_numbered_lines(
             break;
         };
         *budget = left;
-        push_fmt(out, format_args!("\n{}{number}:{text}", marker(number)));
         shown.insert(number);
         previous = Some(number);
     }
