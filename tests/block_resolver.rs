@@ -121,6 +121,19 @@ fn an_unclear_end_is_refused() {
 }
 
 #[test]
+fn a_block_that_the_preprocessor_splits_is_refused() {
+    let branches = "namespace n {\nint f() {\n#ifdef A\n  if (a) {\n#else\n  if (b) {\n#endif\n    g();\n  }\n}\nint h() {\n}\n}\n";
+    assert!(refused("a.cpp", branches, 2).contains("line 5 splits the block"));
+    refused("a.cs", branches, 2);
+    let headers = "#ifdef A\nint f(int a) {\n#else\nint f() {\n#endif\n  g();\n}\n";
+    refused("a.c", headers, 2);
+    refused("a.c", headers, 4);
+
+    let balanced = "int f() {\n#if A\n  if (a) {\n  }\n# else\n  g();\n#endif\n}\nint h() {\n}\n";
+    assert_eq!(block("a.c", balanced, 1), (1, 8));
+}
+
+#[test]
 fn clauses_belong_to_the_block_before_them() {
     let commented = "if (a) {\n}\n// Otherwise.\nelse {\n}\nb();\n";
     assert_eq!(block("a.js", commented, 1), (1, 5));

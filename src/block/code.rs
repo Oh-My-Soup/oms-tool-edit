@@ -105,9 +105,30 @@ impl<'a> CodeBytes<'a> {
 
     /// Read until the bracket that closes one of the kind `open`, which was just read. Returns
     /// the closing byte.
+    ///
+    /// The branches of an `#if` can each open the same block. The brackets are then counted twice,
+    /// so a block with such branches has no clear end.
     pub(super) fn matching(&mut self, open: u8, close: u8) -> Result<CodeByte, String> {
         let mut depth = 1_usize;
+        let mut depths_at_if = Vec::new();
         while let Some(found) = self.next()? {
+            let is_clear = match self.conditional_directive(found) {
+                Some("if" | "ifdef" | "ifndef") => {
+                    depths_at_if.push(depth);
+                    true
+                }
+                Some("else" | "elif" | "elifdef" | "elifndef") => {
+                    depths_at_if.last() == Some(&depth)
+                }
+                Some("endif") => depths_at_if.pop().is_some(),
+                _ => true,
+            };
+            if !is_clear {
+                return Err(format!(
+                    "the preprocessor directive on line {} splits the block",
+                    found.line.saturating_add(1)
+                ));
+            }
             if found.byte == open {
                 depth = depth.saturating_add(1);
             } else if found.byte == close {
@@ -118,6 +139,17 @@ impl<'a> CodeBytes<'a> {
             }
         }
         Err("unbalanced block delimiter before end of file".to_owned())
+    }
+
+    /// The name of the preprocessor directive that starts at `found`.
+    fn conditional_directive(&self, found: CodeByte) -> Option<&'a str> {
+        if found.byte != b'#' || !matches!(self.language, Language::CFamily | Language::CSharp) {
+            return None;
+        }
+        let directive = self.lines.get(found.line)?.trim_start().strip_prefix('#')?;
+        directive
+            .split(|ch: char| !ch.is_ascii_alphabetic())
+            .find(|word| !word.is_empty())
     }
 
     fn next_line(&mut self) {
