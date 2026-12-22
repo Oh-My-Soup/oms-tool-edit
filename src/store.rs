@@ -10,7 +10,7 @@ use std::{
 use crate::{
     clipboard::byte_len,
     error::{EditError, Rejection},
-    hash::{file_hash, is_same_version},
+    hash::{file_hash, is_same_version, version_id},
     text::split_lines,
     types::saturating_u32,
 };
@@ -80,12 +80,19 @@ impl Clipboard {
     }
 }
 
+/// A tag that was given out, and the version of the file that it stood for.
+#[derive(Debug, PartialEq, Eq)]
+struct IssuedTag {
+    tag: String,
+    version: u64,
+}
+
 #[derive(Debug, Default)]
 struct PathHistory {
     /// Newest-last bounded queue of retained full-file snapshots.
     versions: VecDeque<Snapshot>,
     /// Bounded queue of tags issued for this path (survives version eviction).
-    issued_tags: VecDeque<String>,
+    issued_tags: VecDeque<IssuedTag>,
 }
 
 impl PathHistory {
@@ -93,11 +100,13 @@ impl PathHistory {
         self.versions.iter().map(|snap| snap.text.len()).sum()
     }
 
-    fn record_issued_tag(&mut self, tag: &str) {
-        if let Some(pos) = self.issued_tags.iter().position(|issued| issued == tag) {
-            self.issued_tags.remove(pos);
-        }
-        self.issued_tags.push_back(tag.to_owned());
+    fn record_issued_tag(&mut self, tag: &str, version: u64) {
+        let issued = IssuedTag {
+            tag: tag.to_owned(),
+            version,
+        };
+        self.issued_tags.retain(|earlier| *earlier != issued);
+        self.issued_tags.push_back(issued);
         while self.issued_tags.len() > MAX_ISSUED_TAGS_PER_PATH {
             self.issued_tags.pop_front();
         }
@@ -203,11 +212,12 @@ impl EditStore {
         seen_lines: Option<BTreeSet<u32>>,
     ) -> String {
         let hash = file_hash(lf_text);
+        let version = version_id(lf_text);
         let mut guard = self.lock();
 
         if lf_text.len() > MAX_SNAPSHOT_FILE_BYTES {
             let hist = guard.paths.entry(path.to_owned()).or_default();
-            hist.record_issued_tag(&hash);
+            hist.record_issued_tag(&hash, version);
             guard.touch_lru(path);
             guard.evict_if_needed(path);
             return hash;
@@ -216,7 +226,7 @@ impl EditStore {
         let max_versions = guard.max_versions_per_path;
         let hist = guard.paths.entry(path.to_owned()).or_default();
         let bytes_before = hist.total_bytes();
-        hist.record_issued_tag(&hash);
+        hist.record_issued_tag(&hash, version);
 
         let known = hist
             .versions
@@ -224,7 +234,7 @@ impl EditStore {
             .position(|version| version.hash == hash)
             .and_then(|pos| hist.versions.remove(pos))
             // Another text with the same 16-bit tag is another version, and what was seen of it
-            // says nothing about this one.
+            // says nothing about this one. `issued_tags` remembers that there are two.
             .filter(|known| is_same_version(&known.text, lf_text));
         let seen_lines = match (
             known.as_ref().and_then(|known| known.seen_lines.clone()),
@@ -299,7 +309,27 @@ impl EditStore {
         guard
             .paths
             .get(path)
-            .is_some_and(|hist| hist.issued_tags.iter().any(|issued| issued == &upper))
+            .is_some_and(|hist| hist.issued_tags.iter().any(|issued| issued.tag == upper))
+    }
+
+    /// Whether `tag` was given out for a version of `path` other than `lf_text`. A patch with this
+    /// tag can be meant for that version.
+    pub(crate) fn has_other_version(&self, path: &str, tag: &str, lf_text: &str) -> bool {
+        let version = version_id(lf_text);
+        self.lock().paths.get(path).is_some_and(|hist| {
+            hist.issued_tags
+                .iter()
+                .any(|issued| issued.tag == tag && issued.version != version)
+        })
+    }
+
+    /// From now on `tag` only stands for `lf_text`, because a refusal has just shown it.
+    pub(crate) fn settle_tag(&self, path: &str, tag: &str, lf_text: &str) {
+        let version = version_id(lf_text);
+        if let Some(hist) = self.lock().paths.get_mut(path) {
+            hist.issued_tags
+                .retain(|issued| issued.tag != tag || issued.version == version);
+        }
     }
 
     /// Return all paths in the store that have issued `tag` (for wrong-file tag diagnostics).
@@ -311,7 +341,7 @@ impl EditStore {
             .paths
             .iter()
             .filter(|(_, hist)| {
-                hist.issued_tags.iter().any(|issued| issued == &upper)
+                hist.issued_tags.iter().any(|issued| issued.tag == upper)
                     || hist.versions.iter().any(|ver| ver.hash == upper)
             })
             .map(|(path, _)| path.clone())

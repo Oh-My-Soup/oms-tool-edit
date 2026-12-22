@@ -4,6 +4,8 @@
 //! XXH32(seed = 0) over LF-normalized text with trailing `[' ', '\t', '\r']`
 //! stripped from each line, formatted as uppercase 4-hex (`digest & 0xffff`).
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 /// Number of hexadecimal characters in a hashline snapshot tag.
 const FILE_HASH_LENGTH: usize = 4;
 
@@ -210,6 +212,17 @@ pub(crate) fn is_same_version(left: &str, right: &str) -> bool {
             .split('\n')
             .map(tagged_part)
             .eq(right.split('\n').map(tagged_part))
+}
+
+/// A number for the version of a file that `text` is, in the sense of [`is_same_version`]. It has 64
+/// bits, so it tells versions with equal tags apart after their text is gone.
+#[must_use]
+pub(crate) fn version_id(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for line in text.split('\n') {
+        tagged_part(line).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// Whether `tag` is a valid 4-hex snapshot tag (case-insensitive hex digits).

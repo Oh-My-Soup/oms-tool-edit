@@ -116,7 +116,7 @@ pub(super) fn build_tag_mismatch_error(
         push_fmt(
             &mut msg,
             format_args!(
-                "`{path}` is not the version that was read, although both have the tag `#{actual_tag}`. Check the lines below.\n"
+                "Two versions of `{path}` have the tag `#{actual_tag}`, so this patch can be meant for the other one. Check the lines below, and send it again if it is right for them.\n"
             ),
         );
     } else if !other_paths.is_empty() && previous.is_none() {
@@ -205,6 +205,9 @@ pub(super) fn build_tag_mismatch_error(
         &mut budget,
     );
     store.record_snapshot(path, current_lf, Some(shown));
+    if expected_tag == actual_tag {
+        store.settle_tag(path, actual_tag, current_lf);
+    }
 
     EditError::rejected(Rejection::TagMismatch, msg)
 }

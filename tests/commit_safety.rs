@@ -241,17 +241,46 @@ async fn overlapping_edits_are_refused_also_across_sections_and_blocks() {
     assert_eq!(files.text("a.rs").unwrap(), source);
 }
 
-#[tokio::test]
-async fn another_version_with_the_same_tag_is_stale() {
+/// Two texts with the same tag.
+fn colliding_texts() -> (String, String) {
     let mut by_tag = HashMap::new();
-    let (read, current) = (0..)
+    (0..)
         .map(|n| format!("version {n}\nend\n"))
         .find_map(|text| {
             by_tag
                 .insert(file_hash(&text), text.clone())
                 .map(|earlier| (earlier, text))
         })
-        .expect("16 bits collide");
+        .expect("16 bits collide")
+}
+
+#[tokio::test]
+async fn a_tag_of_two_versions_that_were_read_is_not_taken_for_the_newer_one() {
+    let (old, current) = colliding_texts();
+    let files = MemoryFiles::new(&[("a.txt", &current)]);
+    let store = EditStore::new();
+    store.record_read("a.txt", &old, None);
+    // The text of the old version is no longer kept after these.
+    for n in 0..5 {
+        store.record_read("a.txt", &format!("between {n}\n"), None);
+    }
+    store.record_read("a.txt", &current, None);
+    store.record_read("a.txt", &current, None);
+
+    let stale = "[a.txt#{a.txt}]\nPUT 1.=1:\n+mine\n";
+    let error = apply(&files, &store, stale).await.unwrap_err();
+    assert!(error.starts_with("TagMismatch"), "{error}");
+    assert!(error.contains("Two versions of `a.txt`"), "{error}");
+    assert!(error.contains(current.lines().next().unwrap()), "{error}");
+    assert_eq!(files.text("a.txt").unwrap(), current);
+
+    apply(&files, &store, stale).await.unwrap();
+    assert_eq!(files.text("a.txt").unwrap(), "mine\nend\n");
+}
+
+#[tokio::test]
+async fn another_version_with_the_same_tag_is_stale() {
+    let (read, current) = colliding_texts();
     let files = MemoryFiles::new(&[("a.txt", &current)]);
     let store = EditStore::new();
     store.record_read("a.txt", &read, None);
@@ -259,7 +288,7 @@ async fn another_version_with_the_same_tag_is_stale() {
     let patch = "[a.txt#{a.txt}]\nPUT 1.=1:\n+mine\n";
     let error = apply(&files, &store, patch).await.unwrap_err();
     assert!(error.starts_with("TagMismatch"), "{error}");
-    assert!(error.contains("not the version that was read"), "{error}");
+    assert!(error.contains("Two versions of `a.txt`"), "{error}");
     assert_eq!(files.text("a.txt").unwrap(), current);
 
     // The refusal showed the current lines, so the same patch is now meant for them.

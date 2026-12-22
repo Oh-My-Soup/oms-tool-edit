@@ -18,7 +18,7 @@ use crate::{
     budget::{ByteBudget, MAX_STAGED_BYTES},
     clipboard::resolve_clipboard_edits,
     error::{EditError, Rejection},
-    hash::{file_hash, format_hashline_header, is_same_version},
+    hash::{file_hash, format_hashline_header},
     input::{PatchSection, SectionTag, parse_patch},
     parser::{ParsedSectionOps, is_not_cut, validate_file_ops},
     store::{Clipboard, EditStore, NOOP_HARD_LIMIT},
@@ -184,13 +184,10 @@ impl FileEdits {
                 let loaded = load_utf8_file(&path, backend).await?;
                 budget.spend(loaded.original.bytes.len())?;
                 let current = &loaded.original;
-                let known = store.by_hash(path.as_str(), expected_tag);
-                // A tag has 16 bits. If the text that was read under it is still known, it has to
-                // be this text.
+                // A tag has 16 bits. If another text was shown under it, the patch can be meant for
+                // that one, also when this text was shown later.
                 let is_current = current.tag == *expected_tag
-                    && known
-                        .as_ref()
-                        .is_none_or(|known| is_same_version(&known.text, &current.lf_text));
+                    && !store.has_other_version(path.as_str(), expected_tag, &current.lf_text);
                 if !is_current {
                     return Err(build_tag_mismatch_error(
                         section,
@@ -202,6 +199,7 @@ impl FileEdits {
                     )
                     .into());
                 }
+                let known = store.by_hash(path.as_str(), expected_tag);
                 (Some(loaded), known.and_then(|known| known.seen_lines))
             }
         };
