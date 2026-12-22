@@ -231,11 +231,8 @@ impl EditStore {
         let known = hist
             .versions
             .iter()
-            .position(|version| version.hash == hash)
-            .and_then(|pos| hist.versions.remove(pos))
-            // Another text with the same 16-bit tag is another version, and what was seen of it
-            // says nothing about this one. `issued_tags` remembers that there are two.
-            .filter(|known| is_same_version(&known.text, lf_text));
+            .position(|version| version.hash == hash && is_same_version(&version.text, lf_text))
+            .and_then(|pos| hist.versions.remove(pos));
         let seen_lines = match (
             known.as_ref().and_then(|known| known.seen_lines.clone()),
             seen_lines,
@@ -405,5 +402,43 @@ impl EditStore {
     pub(crate) fn clear_noop(&self, path: &str) {
         let mut guard = self.lock();
         guard.noop_streaks.remove(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colliding_versions_retain_independent_seen_lines() {
+        let mut by_tag = HashMap::new();
+        let (first, second) = (0..)
+            .map(|n| format!("version {n}\nend\n"))
+            .find_map(|text| {
+                by_tag
+                    .insert(file_hash(&text), text.clone())
+                    .map(|earlier| (earlier, text))
+            })
+            .expect("16 bits collide");
+        let tag = file_hash(&first);
+        let store = EditStore::new();
+
+        store.record_read("a.txt", &first, Some(&[1]));
+        store.record_read("a.txt", &second, Some(&[2]));
+        store.record_read("a.txt", &first, Some(&[2]));
+
+        let snapshot = store.by_hash("a.txt", &tag).expect("snapshot is retained");
+        assert!(is_same_version(&snapshot.text, &first));
+        assert_eq!(
+            snapshot
+                .seen_lines
+                .as_deref()
+                .map(BTreeSet::iter)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
     }
 }
