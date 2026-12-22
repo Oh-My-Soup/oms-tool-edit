@@ -3,70 +3,80 @@
 
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::hash::file_hash;
+use crate::{
+    clipboard::byte_len,
+    error::{EditError, Rejection},
+    hash::{file_hash, is_same_version},
+    text::split_lines,
+    types::saturating_u32,
+};
 
 /// Retained path count before LRU eviction.
-pub const DEFAULT_MAX_PATHS: usize = 256;
+const DEFAULT_MAX_PATHS: usize = 256;
 
 /// Full-file versions retained per path.
-pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
+const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
 
 /// Tags remembered per path past version eviction so stale-tag diagnostics remain accurate.
 const MAX_ISSUED_TAGS_PER_PATH: usize = 64;
 
 /// Global ceiling on retained snapshot text allocations (64 MiB).
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Files larger than this are never retained in full inside the snapshot store (4 MiB).
-pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SNAPSHOT_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Consecutive identical no-op edits before the loop guard escalates to a hard stop.
 pub const NOOP_HARD_LIMIT: u32 = 3;
 
+/// Named registers that one session can hold.
+const MAX_REGISTERS: usize = 64;
+
+/// Bytes that the named registers of one session can hold together (16 MiB).
+const MAX_REGISTER_BYTES: usize = 16 * 1024 * 1024;
+
 /// One observed full-file version for a canonical relative path.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    pub path: String,
-    pub text: Arc<str>,
-    pub hash: String,
+    pub(crate) text: Arc<str>,
+    pub(crate) hash: String,
     /// Displayed 1-indexed line numbers when read provenance was recorded.
-    pub seen_lines: Option<Arc<BTreeSet<u32>>>,
+    pub(crate) seen_lines: Option<Arc<BTreeSet<u32>>>,
 }
 
 /// Transactional clipboard registers threaded across sections and persisted across calls.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Clipboard {
     /// Latest anonymous cut within the active batch.
-    pub lines: Option<Vec<String>>,
+    pub(crate) lines: Option<Vec<String>>,
     /// Named registers (`@name`), persisted across committed tool calls.
     pub named: HashMap<String, Vec<String>>,
     /// Unconsumed anonymous cut descriptions (to reject ambiguous multiple anonymous cuts).
-    pub pending_anon_cuts: Vec<String>,
+    pub(crate) pending_anon_cuts: Vec<String>,
 }
 
 impl Clipboard {
-    /// Start a new patch batch retaining ONLY previously committed named registers.
-    #[must_use]
-    pub fn start_batch(source: &Self) -> Self {
-        Self {
-            lines: None,
-            named: source.named.clone(),
-            pending_anon_cuts: Vec::new(),
+    /// Refuse registers that take more memory than a session may keep. A register can be the only
+    /// copy of lines that were cut, so none is dropped to make room.
+    pub(crate) fn check_limits(&self) -> Result<(), EditError> {
+        let count = self.named.len();
+        let bytes = self
+            .named
+            .values()
+            .fold(0_usize, |sum, rows| sum.saturating_add(byte_len(rows)));
+        if count <= MAX_REGISTERS && bytes <= MAX_REGISTER_BYTES {
+            return Ok(());
         }
-    }
-
-    /// Create an isolated transactional copy for staging.
-    #[must_use]
-    pub fn fork(&self) -> Self {
-        self.clone()
-    }
-
-    /// Commit named registers produced by a successful patch batch.
-    pub fn commit_from(&mut self, fork: &Self) {
-        self.named.extend(fork.named.clone());
+        Err(EditError::rejected(
+            Rejection::Clipboard,
+            format!(
+                "The named registers would hold {count} registers with {bytes} bytes (at most {MAX_REGISTERS} registers with {MAX_REGISTER_BYTES} bytes). Reuse the name of a register that you no longer need."
+            ),
+        ))
     }
 }
 
@@ -169,12 +179,11 @@ impl EditStore {
         )
     }
 
-    #[must_use]
-    pub fn with_limits(
-        max_paths: usize,
-        max_versions_per_path: usize,
-        max_total_bytes: usize,
-    ) -> Self {
+    fn lock(&self) -> MutexGuard<'_, StoreInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn with_limits(max_paths: usize, max_versions_per_path: usize, max_total_bytes: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(StoreInner::new(
                 max_paths,
@@ -187,19 +196,16 @@ impl EditStore {
     /// Record a full-file LF-normalized snapshot and optional seen-line provenance.
     ///
     /// Returns the computed 4-hex uppercase content tag.
-    pub fn record_snapshot(
+    pub(crate) fn record_snapshot(
         &self,
         path: &str,
         lf_text: &str,
         seen_lines: Option<BTreeSet<u32>>,
     ) -> String {
         let hash = file_hash(lf_text);
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
 
-        if (lf_text.len() as u64) > MAX_SNAPSHOT_FILE_BYTES {
+        if lf_text.len() > MAX_SNAPSHOT_FILE_BYTES {
             let hist = guard.paths.entry(path.to_owned()).or_default();
             hist.record_issued_tag(&hash);
             guard.touch_lru(path);
@@ -207,53 +213,48 @@ impl EditStore {
             return hash;
         }
 
-        let mut total_delta_sub = 0usize;
-        let mut total_delta_add = 0usize;
-        {
-            let max_versions = guard.max_versions_per_path;
-            let hist = guard.paths.entry(path.to_owned()).or_default();
-            hist.record_issued_tag(&hash);
+        let max_versions = guard.max_versions_per_path;
+        let hist = guard.paths.entry(path.to_owned()).or_default();
+        let bytes_before = hist.total_bytes();
+        hist.record_issued_tag(&hash);
 
-            if let Some(mut existing) = hist
-                .versions
-                .iter()
-                .position(|ver| ver.hash == hash)
-                .and_then(|pos| hist.versions.remove(pos))
-            {
-                // Merge seen lines when additional windows of the same version are read.
-                match (existing.seen_lines.as_ref(), seen_lines) {
-                    (Some(old_set), Some(new_set)) => {
-                        let mut merged = (**old_set).clone();
-                        merged.extend(new_set);
-                        existing.seen_lines = Some(Arc::new(merged));
-                    }
-                    (None, Some(new_set)) => {
-                        existing.seen_lines = Some(Arc::new(new_set));
-                    }
-                    _ => {}
-                }
-                hist.versions.push_back(existing);
-            } else {
-                let text_arc: Arc<str> = Arc::from(lf_text);
-                total_delta_add += text_arc.len();
-                hist.versions.push_back(Snapshot {
-                    path: path.to_owned(),
-                    text: text_arc,
-                    hash: hash.clone(),
-                    seen_lines: seen_lines.map(Arc::new),
-                });
-                while hist.versions.len() > max_versions {
-                    if let Some(evicted) = hist.versions.pop_front() {
-                        total_delta_sub += evicted.text.len();
-                    }
-                }
+        let known = hist
+            .versions
+            .iter()
+            .position(|version| version.hash == hash)
+            .and_then(|pos| hist.versions.remove(pos))
+            // Another text with the same 16-bit tag is another version, and what was seen of it
+            // says nothing about this one.
+            .filter(|known| is_same_version(&known.text, lf_text));
+        let seen_lines = match (
+            known.as_ref().and_then(|known| known.seen_lines.clone()),
+            seen_lines,
+        ) {
+            (Some(earlier), Some(now)) => {
+                let mut merged = (*earlier).clone();
+                merged.extend(now);
+                Some(Arc::new(merged))
             }
+            (earlier, now) => now.map(Arc::new).or(earlier),
+        };
+        let text = match known {
+            Some(known) if *known.text == *lf_text => known.text,
+            _ => Arc::from(lf_text),
+        };
+        hist.versions.push_back(Snapshot {
+            text,
+            hash: hash.clone(),
+            seen_lines,
+        });
+        while hist.versions.len() > max_versions {
+            hist.versions.pop_front();
         }
+        let bytes_after = hist.total_bytes();
 
         guard.total_bytes = guard
             .total_bytes
-            .saturating_sub(total_delta_sub)
-            .saturating_add(total_delta_add);
+            .saturating_sub(bytes_before)
+            .saturating_add(bytes_after);
         guard.touch_lru(path);
         guard.evict_if_needed(path);
         hash
@@ -270,9 +271,7 @@ impl EditStore {
         let seen = if let Some(lines) = displayed_lines {
             lines.iter().copied().collect()
         } else {
-            let count = u32::try_from(crate::hash::split_addressable_file_lines(lf_text).len())
-                .unwrap_or(u32::MAX);
-            (1..=count).collect()
+            (1..=saturating_u32(split_lines(lf_text).0.len())).collect()
         };
         self.record_snapshot(path, lf_text, Some(seen))
     }
@@ -281,10 +280,7 @@ impl EditStore {
     #[must_use]
     pub fn by_hash(&self, path: &str, tag: &str) -> Option<Snapshot> {
         let upper = tag.to_ascii_uppercase();
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         guard
             .paths
             .get(path)?
@@ -297,12 +293,9 @@ impl EditStore {
 
     /// Whether `path` ever issued `tag` in this session (even if full text was evicted).
     #[must_use]
-    pub fn issued_hash(&self, path: &str, tag: &str) -> bool {
+    pub(crate) fn issued_hash(&self, path: &str, tag: &str) -> bool {
         let upper = tag.to_ascii_uppercase();
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         guard
             .paths
             .get(path)
@@ -311,12 +304,9 @@ impl EditStore {
 
     /// Return all paths in the store that have issued `tag` (for wrong-file tag diagnostics).
     #[must_use]
-    pub fn paths_with_hash(&self, tag: &str) -> Vec<String> {
+    pub(crate) fn paths_with_hash(&self, tag: &str) -> Vec<String> {
         let upper = tag.to_ascii_uppercase();
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock();
         let mut matches: Vec<String> = guard
             .paths
             .iter()
@@ -330,12 +320,9 @@ impl EditStore {
         matches
     }
 
-    /// Remove all snapshot state for a deleted path (or move it to a new destination).
-    pub fn remove_path(&self, path: &str) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Remove all snapshot state of a path that no longer exists.
+    pub(crate) fn remove_path(&self, path: &str) {
+        let mut guard = self.lock();
         if let Some(hist) = guard.paths.remove(path) {
             guard.total_bytes = guard.total_bytes.saturating_sub(hist.total_bytes());
         }
@@ -348,29 +335,30 @@ impl EditStore {
     /// Start a new transactional clipboard batch containing committed named registers.
     #[must_use]
     pub fn start_clipboard_batch(&self) -> Clipboard {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Clipboard::start_batch(&guard.clipboard)
+        let guard = self.lock();
+        Clipboard {
+            named: guard.clipboard.named.clone(),
+            ..Clipboard::default()
+        }
     }
 
     /// Commit named registers from a completed batch into the shared store.
-    pub fn commit_clipboard(&self, batch: &Clipboard) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clipboard.commit_from(batch);
+    pub(crate) fn commit_clipboard(&self, batch: Clipboard) {
+        let mut guard = self.lock();
+        guard.clipboard.named.extend(batch.named);
     }
 
-    /// Record a byte-identical no-op attempt for `(path, payload_hash)`.
+    /// Record that `raw_patch` changed nothing in `path`.
     /// Returns the consecutive identical no-op count (`>= 1`).
-    pub fn record_noop(&self, path: &str, payload_hash: u64) -> u32 {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn record_noop(&self, path: &str, raw_patch: &str) -> u32 {
+        let mut hasher = DefaultHasher::new();
+        raw_patch.hash(&mut hasher);
+        let payload_hash = hasher.finish();
+        let mut guard = self.lock();
+        if guard.noop_streaks.len() >= guard.max_paths && !guard.noop_streaks.contains_key(path) {
+            // Only consecutive attempts count, so old streaks are not worth keeping.
+            guard.noop_streaks.clear();
+        }
         let entry = guard
             .noop_streaks
             .entry(path.to_owned())
@@ -384,11 +372,8 @@ impl EditStore {
     }
 
     /// Clear any active no-op streak for `path` after a genuine change succeeds.
-    pub fn clear_noop(&self, path: &str) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn clear_noop(&self, path: &str) {
+        let mut guard = self.lock();
         guard.noop_streaks.remove(path);
     }
 }

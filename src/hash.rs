@@ -1,16 +1,14 @@
-//! Pure-Rust standard XXH32, XXH64, and hashline content-tag formatting helpers.
+//! XXH32, the content tag of a file, and the header line that carries it.
 //!
 //! Matches upstream `oh-my-soup/crates/edit/src/store.rs::file_hash` bit-for-bit:
 //! XXH32(seed = 0) over LF-normalized text with trailing `[' ', '\t', '\r']`
 //! stripped from each line, formatted as uppercase 4-hex (`digest & 0xffff`).
 
-use std::fmt::Write as _;
-
 /// Number of hexadecimal characters in a hashline snapshot tag.
-pub const FILE_HASH_LENGTH: usize = 4;
+const FILE_HASH_LENGTH: usize = 4;
 
 /// Sentinel tag used to create a brand-new file exclusively (`[path#NEW]`).
-pub const NEW_FILE_TAG: &str = "NEW";
+pub(crate) const NEW_FILE_TAG: &str = "NEW";
 
 // Standard xxHash32 primes (Yann Collet xxHash specification v0.1.1).
 const PRIME32_1: u32 = 0x9E37_79B1;
@@ -18,13 +16,6 @@ const PRIME32_2: u32 = 0x85EB_CA77;
 const PRIME32_3: u32 = 0xC2B2_AE3D;
 const PRIME32_4: u32 = 0x27D4_EB2F;
 const PRIME32_5: u32 = 0x1656_67B1;
-
-// Standard xxHash64 primes (used for stable 64-bit patch payload keys).
-const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
-const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
-const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
-const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
 
 /// Streaming pure-Rust XXH32 hasher conforming strictly to the xxHash32 specification.
 #[derive(Debug, Clone)]
@@ -176,106 +167,6 @@ pub fn xxh32(input: &[u8], seed: u32) -> u32 {
     hasher.digest()
 }
 
-/// One-shot pure-Rust XXH64 helper for stable 64-bit patch payload deduplication keys.
-#[must_use]
-pub fn xxh64(input: &[u8], seed: u64) -> u64 {
-    let len = input.len();
-    let mut rem = input;
-    let mut h64 = if rem.len() >= 32 {
-        let mut v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2);
-        let mut v2 = seed.wrapping_add(PRIME64_2);
-        let mut v3 = seed;
-        let mut v4 = seed.wrapping_sub(PRIME64_1);
-        while let Some((stripe, rest)) = rem.split_first_chunk::<32>() {
-            let [lane1, lane2, lane3, lane4] = read_le_u64_stripe(stripe);
-            v1 = xxh64_round(v1, lane1);
-            v2 = xxh64_round(v2, lane2);
-            v3 = xxh64_round(v3, lane3);
-            v4 = xxh64_round(v4, lane4);
-            rem = rest;
-        }
-        let mut acc = v1
-            .rotate_left(1)
-            .wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12))
-            .wrapping_add(v4.rotate_left(18));
-        acc = xxh64_merge_round(acc, v1);
-        acc = xxh64_merge_round(acc, v2);
-        acc = xxh64_merge_round(acc, v3);
-        acc = xxh64_merge_round(acc, v4);
-        acc
-    } else {
-        seed.wrapping_add(PRIME64_5)
-    };
-
-    h64 = h64.wrapping_add(len as u64);
-
-    while let Some((chunk, rest)) = rem.split_first_chunk::<8>() {
-        let k1 = xxh64_round(0, u64::from_le_bytes(*chunk));
-        h64 ^= k1;
-        h64 = h64
-            .rotate_left(27)
-            .wrapping_mul(PRIME64_1)
-            .wrapping_add(PRIME64_4);
-        rem = rest;
-    }
-    if let Some((chunk, rest)) = rem.split_first_chunk::<4>() {
-        let lane = u64::from(u32::from_le_bytes(*chunk));
-        h64 ^= lane.wrapping_mul(PRIME64_1);
-        h64 = h64
-            .rotate_left(23)
-            .wrapping_mul(PRIME64_2)
-            .wrapping_add(PRIME64_3);
-        rem = rest;
-    }
-    for &byte in rem {
-        h64 ^= u64::from(byte).wrapping_mul(PRIME64_5);
-        h64 = h64.rotate_left(11).wrapping_mul(PRIME64_1);
-    }
-
-    h64 ^= h64 >> 33;
-    h64 = h64.wrapping_mul(PRIME64_2);
-    h64 ^= h64 >> 29;
-    h64 = h64.wrapping_mul(PRIME64_3);
-    h64 ^= h64 >> 32;
-    h64
-}
-
-#[inline]
-const fn read_le_u64_stripe(stripe: &[u8; 32]) -> [u64; 4] {
-    [
-        u64::from_le_bytes([
-            stripe[0], stripe[1], stripe[2], stripe[3], stripe[4], stripe[5], stripe[6], stripe[7],
-        ]),
-        u64::from_le_bytes([
-            stripe[8], stripe[9], stripe[10], stripe[11], stripe[12], stripe[13], stripe[14],
-            stripe[15],
-        ]),
-        u64::from_le_bytes([
-            stripe[16], stripe[17], stripe[18], stripe[19], stripe[20], stripe[21], stripe[22],
-            stripe[23],
-        ]),
-        u64::from_le_bytes([
-            stripe[24], stripe[25], stripe[26], stripe[27], stripe[28], stripe[29], stripe[30],
-            stripe[31],
-        ]),
-    ]
-}
-
-#[inline]
-const fn xxh64_round(acc: u64, lane: u64) -> u64 {
-    acc.wrapping_add(lane.wrapping_mul(PRIME64_2))
-        .rotate_left(31)
-        .wrapping_mul(PRIME64_1)
-}
-
-#[inline]
-const fn xxh64_merge_round(mut acc: u64, val: u64) -> u64 {
-    let val = xxh64_round(0, val);
-    acc ^= val;
-    acc.wrapping_mul(PRIME64_1).wrapping_add(PRIME64_4)
-}
-
 /// Compute the 4-hex uppercase hashline content tag matching upstream `oh-my-soup`.
 ///
 /// Expects LF-normalized, BOM-stripped text (also strips any stray trailing `\r`, spaces,
@@ -288,7 +179,7 @@ pub fn file_hash(text: &str) -> String {
     let mut line_start = 0usize;
     for segment in text.split_inclusive('\n') {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
-        let kept = line.trim_end_matches([' ', '\t', '\r']).len();
+        let kept = tagged_part(line).len();
         if kept < line.len() {
             if let Some(chunk) = bytes.get(run_start..line_start + kept) {
                 hasher.update(chunk);
@@ -303,15 +194,27 @@ pub fn file_hash(text: &str) -> String {
     format!("{:04X}", hasher.digest() & 0xffff)
 }
 
-/// Compute a stable 64-bit key for raw patch input.
+/// The part of a line that counts for the tag.
+fn tagged_part(line: &str) -> &str {
+    line.trim_end_matches([' ', '\t', '\r'])
+}
+
+/// Whether two texts are one version of a file for [`file_hash`]: equal except for the spaces at
+/// the ends of lines.
+///
+/// A tag has only 16 bits, so equal tags do not show this.
 #[must_use]
-pub fn payload_hash(text: &str) -> u64 {
-    xxh64(text.as_bytes(), 0)
+pub(crate) fn is_same_version(left: &str, right: &str) -> bool {
+    left == right
+        || left
+            .split('\n')
+            .map(tagged_part)
+            .eq(right.split('\n').map(tagged_part))
 }
 
 /// Whether `tag` is a valid 4-hex snapshot tag (case-insensitive hex digits).
 #[must_use]
-pub fn is_snapshot_tag(tag: &str) -> bool {
+pub(crate) fn is_snapshot_tag(tag: &str) -> bool {
     tag.len() == FILE_HASH_LENGTH && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -328,43 +231,4 @@ pub fn format_hashline_header(path: &str, tag: &str) -> String {
     } else {
         format!("[{path}#{tag}]")
     }
-}
-
-/// Format one numbered source line (`N:line`).
-#[must_use]
-pub fn format_numbered_line(line_number: u32, line: &str) -> String {
-    format!("{line_number}:{line}")
-}
-
-/// Format every LF-delimited row with 1-based line numbers starting at `start_line`.
-#[must_use]
-pub fn format_numbered_lines(text: &str, start_line: u32) -> String {
-    let lines = split_addressable_file_lines(text);
-    let mut output = String::with_capacity(text.len() + lines.len() * 6);
-    for (idx, line) in lines.iter().enumerate() {
-        if idx > 0 {
-            output.push('\n');
-        }
-        let num = start_line.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "writing into String is infallible"
-        )]
-        let _ = write!(output, "{num}:{line}");
-    }
-    output
-}
-
-/// Split LF-normalized text into addressable lines (omitting the empty sentinel after a
-/// terminal `\n`, matching upstream `split_addressable_file_lines`).
-#[must_use]
-pub fn split_addressable_file_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if text.ends_with('\n') {
-        lines.pop();
-    }
-    lines
 }

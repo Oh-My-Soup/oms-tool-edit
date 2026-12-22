@@ -34,7 +34,7 @@ pub struct EditError {
 
 impl EditError {
     #[must_use]
-    pub fn rejected(kind: Rejection, message: impl Into<String>) -> Self {
+    pub(crate) fn rejected(kind: Rejection, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -42,17 +42,17 @@ impl EditError {
     }
 
     #[must_use]
-    pub fn parse(message: impl Into<String>) -> Self {
+    pub(crate) fn parse(message: impl Into<String>) -> Self {
         Self::rejected(Rejection::Parse, message)
     }
 
     #[must_use]
-    pub fn apply(message: impl Into<String>) -> Self {
+    pub(crate) fn apply(message: impl Into<String>) -> Self {
         Self::rejected(Rejection::Apply, message)
     }
 
     #[must_use]
-    pub fn io(message: impl Into<String>) -> Self {
+    pub(crate) fn io(message: impl Into<String>) -> Self {
         Self::rejected(Rejection::Io, message)
     }
 }

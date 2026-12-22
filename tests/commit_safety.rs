@@ -1,0 +1,602 @@
+//! What a patch does to files when it is stale, fails halfway, or names more than it should.
+
+#![allow(clippy::expect_used, reason = "test code")]
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    BranchId, LogicalCallId, RelativeResourcePath, SessionId, ToolInvocation, TurnId,
+};
+use oms_sdk::{
+    CancelSignal, EarlierSettled, HostCapProxy, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, HostFsWriteRequest, HostFsWriteResponse,
+    ProgressReporter, SdkError, Tool, ToolExecutionContext,
+};
+use oms_tool_edit::{
+    BackendError, EditStore, FileBackend, HashlineEditTool, PatchExecError, Rejection,
+    apply_patch_transactional, file_hash,
+};
+use serde_json::json;
+
+const DEFAULT_MODE: u32 = 0o644;
+
+/// Files in memory, with a mode that only a rename or an overwrite keeps.
+#[derive(Default)]
+struct MemoryFiles {
+    files: Mutex<BTreeMap<String, (Vec<u8>, u32)>>,
+    /// Writes to this path fail, and with `stale_after_failure` every later change too.
+    fail_write: Option<String>,
+    stale_after_failure: bool,
+    is_stale: Mutex<bool>,
+    /// Another program saves `(path, bytes)` right after the path was read for the first time.
+    save_after_read: Mutex<Option<(String, Vec<u8>)>>,
+    ignores_case: bool,
+}
+
+impl MemoryFiles {
+    fn new(files: &[(&str, &str)]) -> Self {
+        let this = Self::default();
+        for (path, text) in files {
+            this.put(path, text, DEFAULT_MODE);
+        }
+        this
+    }
+
+    fn put(&self, path: &str, text: &str, mode: u32) {
+        let mut files = self.files.lock().unwrap();
+        files.insert(path.to_owned(), (text.as_bytes().to_vec(), mode));
+    }
+
+    fn text(&self, path: &str) -> Option<String> {
+        let files = self.files.lock().unwrap();
+        files
+            .get(path)
+            .map(|(bytes, _)| String::from_utf8(bytes.clone()).unwrap())
+    }
+
+    fn mode(&self, path: &str) -> Option<u32> {
+        self.files.lock().unwrap().get(path).map(|(_, mode)| *mode)
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.files.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn key(&self, path: &RelativeResourcePath) -> String {
+        if self.ignores_case {
+            path.as_str().to_lowercase()
+        } else {
+            path.as_str().to_owned()
+        }
+    }
+
+    fn check_fence(&self) -> Result<(), BackendError> {
+        if *self.is_stale.lock().unwrap() {
+            return Err(BackendError::Security(SdkError::StaleEpoch(
+                "policy epoch advanced".to_owned(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl FileBackend for MemoryFiles {
+    async fn read_file(&self, path: &RelativeResourcePath) -> Result<Vec<u8>, BackendError> {
+        let key = self.key(path);
+        let mut files = self.files.lock().unwrap();
+        let found = files
+            .get(&key)
+            .map(|(bytes, _)| bytes.clone())
+            .ok_or_else(|| BackendError::NotFound(key.clone()));
+        let mut pending = self.save_after_read.lock().unwrap();
+        if pending.as_ref().is_some_and(|(target, _)| *target == key) {
+            if let Some((_, bytes)) = pending.take() {
+                files.insert(key, (bytes, DEFAULT_MODE));
+            }
+        }
+        found
+    }
+
+    async fn write_file(
+        &self,
+        path: &RelativeResourcePath,
+        content: Vec<u8>,
+        _create_parents: bool,
+        overwrite: bool,
+    ) -> Result<(), BackendError> {
+        self.check_fence()?;
+        let key = self.key(path);
+        if self.fail_write.as_ref() == Some(&key) {
+            *self.is_stale.lock().unwrap() = self.stale_after_failure;
+            self.check_fence()?;
+            return Err(BackendError::Io("no space left on device".to_owned()));
+        }
+        let mut files = self.files.lock().unwrap();
+        let mode = files.get(&key).map(|(_, mode)| *mode);
+        if mode.is_some() && !overwrite {
+            return Err(BackendError::AlreadyExists(key));
+        }
+        files.insert(key, (content, mode.unwrap_or(DEFAULT_MODE)));
+        Ok(())
+    }
+
+    async fn remove_file(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
+        self.check_fence()?;
+        let key = self.key(path);
+        let removed = self.files.lock().unwrap().remove(&key);
+        removed.map(|_| ()).ok_or(BackendError::NotFound(key))
+    }
+
+    async fn rename_file(
+        &self,
+        from: &RelativeResourcePath,
+        to: &RelativeResourcePath,
+        _create_parents: bool,
+        overwrite: bool,
+    ) -> Result<(), BackendError> {
+        self.check_fence()?;
+        let (from, to) = (self.key(from), self.key(to));
+        let mut files = self.files.lock().unwrap();
+        if files.keys().any(|path| {
+            to.strip_prefix(path.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        }) {
+            return Err(BackendError::Io(format!("{to}: not a directory")));
+        }
+        if files.contains_key(&to) && !overwrite {
+            return Err(BackendError::AlreadyExists(to));
+        }
+        let file = files.remove(&from).ok_or(BackendError::NotFound(from))?;
+        files.insert(to, file);
+        Ok(())
+    }
+}
+
+fn numbered_lines(count: u32) -> String {
+    (1..=count)
+        .map(|n| format!("line {n}\n"))
+        .collect::<Vec<_>>()
+        .concat()
+}
+
+/// Apply a patch in which `{path}` stands for the tag of the file at `path`.
+async fn apply(files: &MemoryFiles, store: &EditStore, patch: &str) -> Result<String, String> {
+    match run(files, store, patch).await {
+        Ok(summary) => Ok(summary),
+        Err(PatchExecError::Edit(error)) => Err(format!("{:?}: {}", error.kind, error.message)),
+        Err(PatchExecError::Security(error)) => Err(error.to_string()),
+    }
+}
+
+async fn run(
+    files: &MemoryFiles,
+    store: &EditStore,
+    patch: &str,
+) -> Result<String, PatchExecError> {
+    let mut patch = patch.to_owned();
+    for path in files.paths() {
+        let text = files.text(&path).unwrap();
+        patch = patch.replace(&format!("{{{path}}}"), &tag_of_next_read(&text));
+    }
+    apply_patch_transactional(&patch, files, store)
+        .await
+        .map(|outcome| outcome.rendered_summary)
+}
+
+fn text_of_next_read(content: &str) -> String {
+    content
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}
+
+fn tag_of_next_read(content: &str) -> String {
+    file_hash(&text_of_next_read(content))
+}
+
+#[tokio::test]
+async fn a_range_far_behind_the_file_is_refused_and_not_expanded() {
+    let files = MemoryFiles::new(&[("a.txt", "one\ntwo\n")]);
+    let store = EditStore::new();
+    for body in [
+        "PUT 1.=4294967295:\n+x",
+        "PUT 4294967295.=4294967295:\n+x",
+        "CUT 1.=4294967295",
+        "CUT 1.=1 @r\nPUT 2.=4294967295 @r",
+        "PUT >4294967295:\n+x",
+    ] {
+        let error = apply(&files, &store, &format!("[a.txt#{{a.txt}}]\n{body}\n"))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("OutOfRange"), "{body}: {error}");
+    }
+    assert_eq!(files.text("a.txt").unwrap(), "one\ntwo\n");
+
+    // One line behind the final newline is where editors show an empty last line.
+    apply(&files, &store, "[a.txt#{a.txt}]\nPUT 2.=3:\n+TWO\n")
+        .await
+        .unwrap();
+    assert_eq!(files.text("a.txt").unwrap(), "one\nTWO\n");
+}
+
+#[tokio::test]
+async fn overlapping_edits_are_refused_also_across_sections_and_blocks() {
+    let source = "fn a() {\n    1;\n}\n";
+    let files = MemoryFiles::new(&[("a.rs", source), ("b.txt", "b\n")]);
+    let store = EditStore::new();
+    for patch in [
+        "[a.rs#{a.rs}]\nPUT 1.=2:\n+x\nCUT 2.=3 @r\n",
+        "[a.rs#{a.rs}]\nPUT 1*:\n+x\nCUT 2.=2 @r\n",
+        "[a.rs#{a.rs}]\nCUT 1.=2 @r\n[b.txt#{b.txt}]\nPUT >$ @r\n[a.rs#{a.rs}]\nCUT 2.=2 @r\n",
+    ] {
+        let error = apply(&files, &store, patch).await.unwrap_err();
+        assert!(error.starts_with("Overlap"), "{patch}: {error}");
+    }
+    assert_eq!(files.text("a.rs").unwrap(), source);
+}
+
+#[tokio::test]
+async fn another_version_with_the_same_tag_is_stale() {
+    let mut by_tag = HashMap::new();
+    let (read, current) = (0..)
+        .map(|n| format!("version {n}\nend\n"))
+        .find_map(|text| {
+            by_tag
+                .insert(file_hash(&text), text.clone())
+                .map(|earlier| (earlier, text))
+        })
+        .expect("16 bits collide");
+    let files = MemoryFiles::new(&[("a.txt", &current)]);
+    let store = EditStore::new();
+    store.record_read("a.txt", &read, None);
+
+    let patch = "[a.txt#{a.txt}]\nPUT 1.=1:\n+mine\n";
+    let error = apply(&files, &store, patch).await.unwrap_err();
+    assert!(error.starts_with("TagMismatch"), "{error}");
+    assert!(error.contains("not the version that was read"), "{error}");
+    assert_eq!(files.text("a.txt").unwrap(), current);
+
+    // The refusal showed the current lines, so the same patch is now meant for them.
+    apply(&files, &store, patch).await.unwrap();
+    assert_eq!(files.text("a.txt").unwrap(), "mine\nend\n");
+}
+
+#[tokio::test]
+async fn a_save_between_check_and_write_is_kept() {
+    let files = MemoryFiles::new(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    *files.save_after_read.lock().unwrap() =
+        Some(("b.txt".to_owned(), b"saved by the user\n".to_vec()));
+    let error = apply(
+        &files,
+        &EditStore::new(),
+        "[a.txt#{a.txt}]\nPUT 1.=1:\n+A\n[b.txt#{b.txt}]\nPUT 1.=1:\n+B\n",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("`b.txt` changed while"), "{error}");
+    assert_eq!(files.text("b.txt").unwrap(), "saved by the user\n");
+    assert_eq!(files.text("a.txt").unwrap(), "a\n");
+}
+
+#[tokio::test]
+async fn two_spellings_of_one_file_do_not_undo_each_other() {
+    let files = MemoryFiles {
+        ignores_case: true,
+        ..MemoryFiles::new(&[("a.txt", "one\ntwo\n")])
+    };
+    let patch = "[A.txt#{a.txt}]\nPUT 1.=1:\n+ONE\n[a.txt#{a.txt}]\nPUT 2.=2:\n+TWO\n";
+    let error = apply(&files, &EditStore::new(), patch).await.unwrap_err();
+    assert!(error.contains("changed while"), "{error}");
+    assert_eq!(files.text("a.txt").unwrap(), "one\ntwo\n");
+}
+
+#[tokio::test]
+async fn a_rollback_that_fails_is_reported_with_a_security_error() {
+    let files = MemoryFiles {
+        fail_write: Some("b.txt".to_owned()),
+        stale_after_failure: true,
+        ..MemoryFiles::new(&[("a.txt", "a\n"), ("b.txt", "b\n")])
+    };
+    let patch = "[a.txt#{a.txt}]\nPUT 1.=1:\n+A\n[b.txt#{b.txt}]\nPUT 1.=1:\n+B\n";
+    let error = run(&files, &EditStore::new(), patch).await.unwrap_err();
+    let PatchExecError::Security(SdkError::StaleEpoch(message)) = error else {
+        panic!("expected a stale epoch, got {error:?}");
+    };
+    assert!(message.contains("restore `a.txt` failed"), "{message}");
+    assert_eq!(files.text("a.txt").unwrap(), "A\n");
+}
+
+#[tokio::test]
+async fn a_removed_file_comes_back_with_its_mode() {
+    for (patch, fail_write) in [
+        (
+            "[run.sh#{run.sh}]\nREM\n[b.txt#{b.txt}]\nPUT 1.=1:\n+B\n",
+            "b.txt",
+        ),
+        (
+            "[run.sh#{run.sh}]\nREM\n[b.txt#{b.txt}]\nPUT 1.=1:\n+B\nMV run.sh\n",
+            "run.sh",
+        ),
+    ] {
+        let files = MemoryFiles {
+            fail_write: Some(fail_write.to_owned()),
+            ..MemoryFiles::new(&[("b.txt", "b\n")])
+        };
+        files.put("run.sh", "#!/bin/sh\n", 0o755);
+        let error = apply(&files, &EditStore::new(), patch).await.unwrap_err();
+        assert!(error.contains("no space left"), "{error}");
+        assert_eq!(files.mode("run.sh"), Some(0o755), "{patch}");
+        assert_eq!(files.text("run.sh").unwrap(), "#!/bin/sh\n");
+        assert_eq!(files.paths(), ["b.txt", "run.sh"]);
+    }
+}
+
+#[tokio::test]
+async fn a_path_is_free_before_another_file_needs_it() {
+    let files = MemoryFiles::new(&[("a", "a\n"), ("b", "b\n"), ("c", "c\n"), ("d", "d\n")]);
+    apply(
+        &files,
+        &EditStore::new(),
+        "[b#{b}]\nMV a/b\n[a#{a}]\nREM\n[d#{d}]\nMV c/d\n[c#{c}]\nMV c/c\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(files.paths(), ["a/b", "c/c", "c/d"]);
+    assert_eq!(files.text("c/c").unwrap(), "c\n");
+}
+
+#[tokio::test]
+async fn swapped_files_keep_their_snapshots() {
+    let files = MemoryFiles::new(&[("x", "x\n"), ("y", "y\n")]);
+    let store = EditStore::new();
+    apply(&files, &store, "[x#{x}]\nMV y\n[y#{y}]\nMV x\n")
+        .await
+        .unwrap();
+    assert!(store.by_hash("x", &file_hash("y\n")).is_some());
+    assert!(store.by_hash("y", &file_hash("x\n")).is_some());
+}
+
+#[tokio::test]
+async fn seen_lines_move_with_the_edit() {
+    let source = numbered_lines(100);
+    let files = MemoryFiles::new(&[("a.txt", &source)]);
+    let store = EditStore::new();
+    let seen: Vec<u32> = (50..=60).collect();
+    store.record_read("a.txt", &source, Some(&seen));
+
+    let rows = "+new\n".repeat(20);
+    apply(
+        &files,
+        &store,
+        &format!("[a.txt#{{a.txt}}]\nPUT <1:\n{rows}"),
+    )
+    .await
+    .unwrap();
+
+    // Line 55 is `line 35` now, which was never shown. Line 75 is `line 55`.
+    let error = apply(&files, &store, "[a.txt#{a.txt}]\nCUT 55.=55\n")
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("UnseenLines"), "{error}");
+    apply(&files, &store, "[a.txt#{a.txt}]\nCUT 75.=75\n")
+        .await
+        .unwrap();
+    assert!(!files.text("a.txt").unwrap().contains("line 55\n"));
+}
+
+#[tokio::test]
+async fn the_reported_tag_is_that_of_the_next_read() {
+    for (path, source, body) in [
+        ("bom.txt", "a\nb\n", "PUT <1:\n+\u{FEFF}first"),
+        ("cr.txt", "a\nb\n", "PUT 1.=1:\n+left\rright"),
+        ("crlf.txt", "\u{FEFF}a\r\nb\r\n", "PUT >$:\n+c"),
+        ("open.txt", "a\r\nb", "PUT >$:\n+c"),
+        ("empty.txt", "", "PUT <1:\n+a"),
+        ("all.txt", "a\n", "CUT 1.=1"),
+    ] {
+        let files = MemoryFiles::new(&[(path, source)]);
+        let patch = format!("[{path}#{{{path}}}]\n{body}\n");
+        let summary = apply(&files, &EditStore::new(), &patch).await.unwrap();
+        let tag = tag_of_next_read(&files.text(path).unwrap());
+        assert!(summary.contains(&format!("[{path}#{tag}]")), "{summary}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_line_after_a_lone_carriage_return_survives() {
+    let files = MemoryFiles::new(&[("a.txt", "x\ny\rz\n")]);
+    apply(&files, &EditStore::new(), "[a.txt#{a.txt}]\nPUT >2:\n+\n")
+        .await
+        .unwrap();
+    let text = files.text("a.txt").unwrap();
+    assert_eq!(text_of_next_read(&text), "x\ny\n\nz\n");
+}
+
+#[tokio::test]
+async fn registers_and_pastes_have_a_limit() {
+    let big = "x".repeat(1024 * 1024 - 1) + "\n";
+    let files = MemoryFiles::new(&[("big.txt", &big.repeat(3)), ("small.txt", "s\n")]);
+    let store = EditStore::new();
+
+    let pastes = "PUT >$ @big\n".repeat(200);
+    let patch =
+        format!("[big.txt#{{big.txt}}]\nCUT 1.=3 @big\n[small.txt#{{small.txt}}]\n{pastes}");
+    let error = apply(&files, &store, &patch).await.unwrap_err();
+    assert!(error.contains("Split it into smaller patches"), "{error}");
+
+    let cuts = (0..65)
+        .map(|n| format!("[f{n}#{}]\nCUT 1.=1 @r{n}\n", file_hash("line\n")))
+        .collect::<Vec<_>>()
+        .concat();
+    for n in 0..65 {
+        files.put(&format!("f{n}"), "line\n", DEFAULT_MODE);
+    }
+    let error = apply(&files, &store, &cuts).await.unwrap_err();
+    assert!(error.contains("65 registers"), "{error}");
+    assert_eq!(files.text("f0").unwrap(), "line\n");
+    assert!(store.start_clipboard_batch().named.is_empty());
+}
+
+#[tokio::test]
+async fn the_summary_of_a_large_change_is_short_and_says_so() {
+    let source = numbered_lines(100_000);
+    let files = MemoryFiles::new(&[("a.txt", &source)]);
+    let store = EditStore::new();
+    let summary = apply(&files, &store, "[a.txt#{a.txt}]\nCUT 2.=99999\n")
+        .await
+        .unwrap();
+    assert!(summary.len() < 200 * 1024, "{}", summary.len());
+    assert!(summary.contains("more line(s) of this diff are not shown"));
+    assert_eq!(files.text("a.txt").unwrap(), "line 1\nline 100000\n");
+
+    // Lines that the summary left out were not seen.
+    let long = "y".repeat(100 * 1024);
+    let files = MemoryFiles::new(&[("long.txt", &format!("a\n{long}\nb\n"))]);
+    let seen = store.record_read("long.txt", &files.text("long.txt").unwrap(), Some(&[1]));
+    apply(
+        &files,
+        &store,
+        &format!("[long.txt#{seen}]\nPUT 1.=1:\n+A\n"),
+    )
+    .await
+    .unwrap();
+    let error = apply(&files, &store, "[long.txt#{long.txt}]\nCUT 2.=2\n")
+        .await
+        .unwrap_err();
+    assert!(error.starts_with("UnseenLines"), "{error}");
+    assert!(error.len() < 1024, "{}", error.len());
+}
+
+/// A host whose first read makes the user cancel the call.
+struct CancellingHost {
+    cancel: tokio::sync::watch::Sender<bool>,
+    writes: Mutex<BTreeSet<String>>,
+}
+
+#[async_trait]
+impl HostCapProxy for CancellingHost {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.cancel.send_replace(true);
+        Ok(HostFsReadResponse {
+            content: b"a\n".to_vec(),
+            eof: true,
+            total_size: 2,
+        })
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("not used".to_owned()))
+    }
+
+    async fn fs_write(&self, req: HostFsWriteRequest) -> Result<HostFsWriteResponse, SdkError> {
+        let path = req.relative_path.as_str().to_owned();
+        self.writes.lock().unwrap().insert(path);
+        Ok(HostFsWriteResponse { bytes_written: 0 })
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_is_cancelled_while_it_reads_writes_nothing() {
+    let (cancel, signal) = CancelSignal::channel();
+    let host = Arc::new(CancellingHost {
+        cancel,
+        writes: Mutex::default(),
+    });
+    let invocation = ToolInvocation {
+        logical_call_id: LogicalCallId::new(1),
+        tool_id: "edit".to_owned(),
+        arguments_json: json!({
+            "patch": format!("[a.txt#{}]\nPUT 1.=1:\n+A\n", file_hash("a\n")),
+        }),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+    let ctx = ToolExecutionContext {
+        host_caps: host.clone(),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: signal,
+        earlier_settled: EarlierSettled::default(),
+    };
+    let error = HashlineEditTool::new()
+        .execute(invocation, ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SdkError::Cancelled(_)), "{error}");
+    assert!(host.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn content_that_is_not_utf8_is_refused() {
+    let files = MemoryFiles::default();
+    files
+        .files
+        .lock()
+        .unwrap()
+        .insert("a.bin".to_owned(), (vec![b'a', 0xff], DEFAULT_MODE));
+    let error = apply_patch_transactional("[a.bin#0000]\nREM\n", &files, &EditStore::new())
+        .await
+        .unwrap_err();
+    let PatchExecError::Edit(error) = error else {
+        panic!("expected an edit error, got {error:?}");
+    };
+    assert_eq!(error.kind, Rejection::InvalidInput);
+    assert!(error.message.contains("from index 1"), "{}", error.message);
+}
+
+/// Contents and the tag and lines they are read as. The tests of `oms-tool-files` and
+/// `oms-tool-edit` have the same table, because `read_file` gives out the tags that `edit` checks
+/// and the two crates cannot share code.
+const TAGGED_CONTENTS: [(&str, &str, &[&str]); 12] = [
+    ("", "5D05", &[]),
+    ("a", "7456", &["a"]),
+    ("a\n", "9585", &["a"]),
+    ("a\n\n", "4F66", &["a", ""]),
+    ("a\r\nb\r\n", "9A46", &["a", "b"]),
+    ("\u{FEFF}a\r\nb", "6540", &["a", "b"]),
+    ("\u{FEFF}\u{FEFF}a\n", "6132", &["\u{FEFF}a"]),
+    ("a \t\r\nb  \n", "9A46", &["a \t", "b  "]),
+    ("a\rb\r\r\nc", "214A", &["a", "b", "", "c"]),
+    ("\r\n", "D352", &[""]),
+    ("ä€𝄞\u{2028}x\n", "8888", &["ä€𝄞\u{2028}x"]),
+    (
+        "0123456789abcdef  \n0123456789abcdef\t0123456789abcdef\n",
+        "4623",
+        &["0123456789abcdef  ", "0123456789abcdef\t0123456789abcdef"],
+    ),
+];
+
+#[tokio::test]
+async fn tags_and_lines_are_those_of_the_read_tool() {
+    for (content, tag, lines) in TAGGED_CONTENTS {
+        let files = MemoryFiles::new(&[("a.txt", content)]);
+        let store = EditStore::new();
+        // A wrong tag makes the tool show the file as it numbers it.
+        let last = lines.len().max(1);
+        let probe = format!("[a.txt#XXXX]\nCUT 1.={last}\n");
+        let probe = probe.replace("XXXX", if tag == "0000" { "0001" } else { "0000" });
+        let error = apply(&files, &store, &probe).await.unwrap_err();
+        assert!(
+            error.contains(&format!("[a.txt#{tag}]")),
+            "{content:?}: {error}"
+        );
+        for (index, line) in lines.iter().enumerate() {
+            let shown = format!("{}:{line}", index + 1);
+            assert!(error.contains(&shown), "{content:?}: {error}");
+        }
+
+        // The tag is accepted, and the file has exactly these lines.
+        let behind = format!("[a.txt#{tag}]\nPUT >{}:\n+x\n", lines.len() + 1);
+        let error = apply(&files, &store, &behind).await.unwrap_err();
+        let count = format!("(file has {} lines)", lines.len());
+        assert!(error.contains(&count), "{content:?}: {error}");
+    }
+}

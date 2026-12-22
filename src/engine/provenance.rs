@@ -3,13 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use super::{push_fmt, usize_to_u32};
 use crate::{
     error::{EditError, Rejection},
-    hash::{format_hashline_header, split_addressable_file_lines},
+    hash::format_hashline_header,
     input::PatchSection,
+    listing::{MAX_LISTED_BYTES, push_numbered_lines},
     store::EditStore,
-    types::{Cursor, Edit, PasteTarget},
+    text::{push_fmt, split_lines},
+    types::{Cursor, Edit, PasteTarget, line_number, saturating_u32},
 };
 
 /// Maximum unseen lines revealed in a single unseen-line rejection response.
@@ -23,13 +24,13 @@ pub(super) fn check_seen_lines_provenance(
     seen: &BTreeSet<u32>,
     store: &EditStore,
 ) -> Result<(), EditError> {
-    let lines = split_addressable_file_lines(lf_text);
-    let total = usize_to_u32(lines.len());
+    let lines = split_lines(lf_text).0;
+    let total = saturating_u32(lines.len());
     let mut targeted = BTreeSet::new();
 
     for edit in edits {
         match edit {
-            Edit::Delete { anchor, .. }
+            Edit::Delete { anchor }
             | Edit::Block { anchor, .. }
             | Edit::CutBlock { anchor, .. }
             | Edit::Insert {
@@ -46,6 +47,7 @@ pub(super) fn check_seen_lines_provenance(
                 targeted.insert(anchor.line);
             }
             Edit::Cut { start, end, .. }
+            | Edit::Replace { start, end, .. }
             | Edit::Paste {
                 at: PasteTarget::Span { start, end },
                 ..
@@ -75,25 +77,15 @@ pub(super) fn check_seen_lines_provenance(
             reveal_set.insert(ctx_l);
         }
     }
-    store.record_snapshot(path, lf_text, Some(reveal_set.clone()));
-
     let mut msg = format!(
         "Rejected edit to `{path}`: targeted line(s) {:?} were not displayed in prior reads. Inspect the revealed lines below and re-issue your edit with {}:\n{}",
         unseen.iter().take(12).collect::<Vec<_>>(),
         format_hashline_header(path, actual_tag),
         format_hashline_header(path, actual_tag),
     );
-    let mut prev: Option<u32> = None;
-    for &line_no in &reveal_set {
-        if let Some(prev_no) = prev {
-            if line_no > prev_no + 1 {
-                msg.push_str("\n…");
-            }
-        }
-        let text = lines.get((line_no - 1) as usize).copied().unwrap_or("");
-        push_fmt(&mut msg, format_args!("\n{line_no}:{text}"));
-        prev = Some(line_no);
-    }
+    let mut budget = MAX_LISTED_BYTES;
+    let shown = push_numbered_lines(&mut msg, &lines, &reveal_set, |_| "", &mut budget);
+    store.record_snapshot(path, lf_text, Some(shown));
 
     Err(EditError::rejected(Rejection::UnseenLines, msg))
 }
@@ -106,8 +98,8 @@ pub(super) fn build_tag_mismatch_error(
     actual_tag: &str,
     store: &EditStore,
 ) -> EditError {
-    let current_lines = split_addressable_file_lines(current_lf);
-    let total = usize_to_u32(current_lines.len());
+    let current_lines = split_lines(current_lf).0;
+    let total = saturating_u32(current_lines.len());
     let authored_anchors = section.collect_anchor_lines();
 
     let previous = store.by_hash(path, expected_tag);
@@ -120,7 +112,14 @@ pub(super) fn build_tag_mismatch_error(
         previous.is_some() || (other_paths.is_empty() && store.issued_hash(path, expected_tag));
 
     let mut msg = String::new();
-    if !other_paths.is_empty() && previous.is_none() {
+    if expected_tag == actual_tag {
+        push_fmt(
+            &mut msg,
+            format_args!(
+                "`{path}` is not the version that was read, although both have the tag `#{actual_tag}`. Check the lines below.\n"
+            ),
+        );
+    } else if !other_paths.is_empty() && previous.is_none() {
         push_fmt(
             &mut msg,
             format_args!(
@@ -146,7 +145,7 @@ pub(super) fn build_tag_mismatch_error(
 
     let mut context_anchors: Vec<u32> = Vec::new();
     if let Some(prev_snap) = &previous {
-        let old_lines = split_addressable_file_lines(&prev_snap.text);
+        let old_lines = split_lines(&prev_snap.text).0;
         for &old_no in &authored_anchors {
             if let Some(&old_line) = old_lines.get(old_no.saturating_sub(1) as usize) {
                 if let Some(new_no) = find_nearest_line(&current_lines, old_line, old_no) {
@@ -192,28 +191,20 @@ pub(super) fn build_tag_mismatch_error(
             display_lines.insert(line_no);
         }
     }
-    store.record_snapshot(path, current_lf, Some(display_lines.clone()));
-
     msg.push_str(&format_hashline_header(path, actual_tag));
-    let mut prev: Option<u32> = None;
-    for &line_no in &display_lines {
-        if let Some(prev_no) = prev {
-            if line_no > prev_no + 1 {
-                msg.push_str("\n…");
-            }
-        }
-        let marker = if context_anchors.contains(&line_no) {
-            "*"
-        } else {
-            " "
-        };
-        let text = current_lines
-            .get((line_no - 1) as usize)
-            .copied()
-            .unwrap_or("");
-        push_fmt(&mut msg, format_args!("\n{marker}{line_no}:{text}"));
-        prev = Some(line_no);
-    }
+    let anchors: BTreeSet<u32> = context_anchors.into_iter().collect();
+    let marker = |line_no: u32| {
+        if anchors.contains(&line_no) { "*" } else { " " }
+    };
+    let mut budget = MAX_LISTED_BYTES;
+    let shown = push_numbered_lines(
+        &mut msg,
+        &current_lines,
+        &display_lines,
+        marker,
+        &mut budget,
+    );
+    store.record_snapshot(path, current_lf, Some(shown));
 
     EditError::rejected(Rejection::TagMismatch, msg)
 }
@@ -225,26 +216,23 @@ fn find_nearest_line(current_lines: &[&str], needle: &str, old_line_1based: u32)
         if line == needle {
             let dist = idx.abs_diff(old_idx);
             if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                best = Some((dist, usize_to_u32(idx + 1)));
+                best = Some((dist, line_number(idx)));
             }
         }
     }
     best.map(|(_, line_no)| line_no)
 }
 
+/// The lines of the new text that were seen in the old one, where `origins` has the old index of
+/// each new line.
 pub(super) fn carry_seen_lines(
-    prior_seen: Option<&BTreeSet<u32>>,
-    newly_shown: &BTreeSet<u32>,
-    new_lf: &str,
-) -> Option<BTreeSet<u32>> {
-    let total = usize_to_u32(split_addressable_file_lines(new_lf).len());
-    prior_seen.map(|prev| {
-        let mut merged: BTreeSet<u32> = prev
-            .iter()
-            .copied()
-            .filter(|&line_no| line_no <= total)
-            .collect();
-        merged.extend(newly_shown.iter().copied());
-        merged
-    })
+    prior_seen: &BTreeSet<u32>,
+    origins: &[Option<usize>],
+) -> BTreeSet<u32> {
+    origins
+        .iter()
+        .enumerate()
+        .filter(|(_, origin)| origin.is_some_and(|old| prior_seen.contains(&line_number(old))))
+        .map(|(new, _)| line_number(new))
+        .collect()
 }

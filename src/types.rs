@@ -42,14 +42,6 @@ pub enum BlockMode {
     InsertAfter,
 }
 
-/// How a resolved block is used (for diagnostics and reporting).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockOpKind {
-    Put,
-    Cut,
-    Paste,
-}
-
 /// Inclusive 1-indexed line span of a resolved syntactic/structural block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockSpan {
@@ -60,13 +52,11 @@ pub struct BlockSpan {
 
 /// Recorded resolution of a block anchor (`N*` / `>N*`) for summary reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockResolution {
+pub(crate) struct BlockResolution {
     pub anchor_line: u32,
     pub start: u32,
     pub end: u32,
     pub kind: &'static str,
-    pub op: BlockOpKind,
-    pub mode: BlockMode,
 }
 
 /// Atomic edit operation lowered from hashline hunks.
@@ -77,10 +67,16 @@ pub enum Edit {
         cursor: Cursor,
         text: String,
         replacement: bool,
-        index: u32,
     },
     /// Delete a single line at `anchor`.
-    Delete { anchor: Anchor, index: u32 },
+    Delete { anchor: Anchor },
+    /// Replace an inclusive span with `lines` (`PUT N.=M:`). It stays a span until the number of
+    /// lines of the file is known, so a huge `M` costs nothing.
+    Replace {
+        start: Anchor,
+        end: Anchor,
+        lines: Vec<String>,
+    },
     /// Unresolved block edit (`PUT N*:`, `PUT >N*:`, `PUT N* @reg`, `PUT >N* @reg`).
     Block {
         anchor: Anchor,
@@ -108,19 +104,26 @@ pub enum Edit {
 
 /// Whole-file directive within a section.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileOp {
+pub(crate) enum FileOp {
     /// Delete the file (`REM`).
     Remove,
     /// Move/rename the file (`MV DEST`).
     Move { dest: String },
 }
 
-/// Result of applying concrete edits to a single file's LF-normalized text.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Result of applying edits to the LF-normalized text of one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyResult {
     pub text: String,
-    pub first_changed_line: Option<u32>,
-    pub changed_spans: Vec<(u32, u32)>,
-    pub warnings: Vec<String>,
-    pub block_resolutions: Vec<BlockResolution>,
+}
+
+/// `value` as a line number or a count of lines. Editable files have far fewer lines than `u32`
+/// can count.
+pub(crate) fn saturating_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// The 1-indexed number of the line at `index`.
+pub(crate) fn line_number(index: usize) -> u32 {
+    saturating_u32(index.saturating_add(1))
 }

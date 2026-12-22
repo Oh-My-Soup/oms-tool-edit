@@ -1,12 +1,15 @@
-//! BOM and per-line ending preservation helpers.
+//! Lines, line endings and byte order marks: from the bytes of a file to LF-normalized text and
+//! back.
 //!
 //! Preserves original UTF-8 BOM, mixed per-line endings (`LF`, `CRLF`, lone `CR`),
 //! and terminal newline presence for untouched lines while applying the file's
 //! dominant line ending to newly inserted or replaced lines.
 
+use std::fmt::{self, Write as _};
+
 /// Individual line terminator style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LineEnding {
+pub(crate) enum LineEnding {
     #[default]
     Lf,
     CrLf,
@@ -14,8 +17,7 @@ pub enum LineEnding {
 }
 
 impl LineEnding {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Lf => "\n",
             Self::CrLf => "\r\n",
@@ -26,14 +28,14 @@ impl LineEnding {
 
 /// Result of stripping a leading UTF-8 BOM (`\u{FEFF}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BomStrip<'a> {
+pub(crate) struct BomStrip<'a> {
     pub had_bom: bool,
     pub text: &'a str,
 }
 
 /// Strip a leading UTF-8 BOM if present.
 #[must_use]
-pub fn strip_bom(content: &str) -> BomStrip<'_> {
+pub(crate) fn strip_bom(content: &str) -> BomStrip<'_> {
     match content.strip_prefix('\u{FEFF}') {
         Some(rest) => BomStrip {
             had_bom: true,
@@ -48,14 +50,12 @@ pub fn strip_bom(content: &str) -> BomStrip<'_> {
 
 /// Captured per-line terminator metadata for lossless mixed-EOL restoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LineEndingMap {
+pub(crate) struct LineEndingMap {
     /// Terminator that originally followed each 0-indexed content line (`None` only on a
     /// final line that had no trailing newline).
     pub per_line: Vec<Option<LineEnding>>,
     /// Dominant terminator style used for newly inserted or replaced lines.
     pub dominant: LineEnding,
-    /// Whether the original file ended with a newline terminator.
-    pub had_trailing_newline: bool,
 }
 
 impl Default for LineEndingMap {
@@ -63,33 +63,14 @@ impl Default for LineEndingMap {
         Self {
             per_line: Vec::new(),
             dominant: LineEnding::Lf,
-            had_trailing_newline: false,
         }
     }
-}
-
-/// Detect the first line-ending style in `content` (CRLF, lone CR, or LF default).
-#[must_use]
-pub fn detect_line_ending(content: &str) -> LineEnding {
-    let bytes = content.as_bytes();
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if byte == b'\r' {
-            if bytes.get(idx + 1) == Some(&b'\n') {
-                return LineEnding::CrLf;
-            }
-            return LineEnding::Cr;
-        }
-        if byte == b'\n' {
-            return LineEnding::Lf;
-        }
-    }
-    LineEnding::Lf
 }
 
 /// Normalize CRLF and lone CR line endings to LF while recording each original line's
 /// exact terminator in [`LineEndingMap`] so untouched lines keep their original bytes.
 #[must_use]
-pub fn normalize_to_lf_with_map(content: &str) -> (String, LineEndingMap) {
+pub(crate) fn normalize_to_lf_with_map(content: &str) -> (String, LineEndingMap) {
     if content.is_empty() {
         return (String::new(), LineEndingMap::default());
     }
@@ -131,37 +112,34 @@ pub fn normalize_to_lf_with_map(content: &str) -> (String, LineEndingMap) {
         }
     }
 
-    let had_trailing_newline = if line_start < bytes.len() {
+    if line_start < bytes.len() {
         if let Some(tail) = content.get(line_start..) {
             lf.push_str(tail);
         }
         per_line.push(None);
-        false
-    } else {
-        true
-    };
+    }
 
     (
         lf,
         LineEndingMap {
             per_line,
             dominant: dominant.unwrap_or(LineEnding::Lf),
-            had_trailing_newline,
         },
     )
 }
 
-/// Normalize CRLF and lone CR line endings to LF.
+/// The text that a later read of `content` numbers and tags: without a byte order mark, and with
+/// every line ending as LF.
 #[must_use]
-pub fn normalize_to_lf(content: &str) -> String {
-    normalize_to_lf_with_map(content).0
+pub(crate) fn canonical_text(content: &str) -> String {
+    normalize_to_lf_with_map(strip_bom(content).text).0
 }
 
 /// Restore serialized bytes from rendered lines + per-line original index provenance,
 /// preserving exact original terminators on untouched lines, applying `map.dominant` to
 /// inserted/replaced lines, and preserving UTF-8 BOM and terminal-newline state.
 #[must_use]
-pub fn restore_lines_preserving_endings(
+pub(crate) fn restore_lines_preserving_endings(
     rendered_lines: &[String],
     origins: &[Option<usize>],
     trailing_newline: bool,
@@ -173,39 +151,47 @@ pub fn restore_lines_preserving_endings(
         out.push('\u{FEFF}');
     }
     let count = rendered_lines.len();
+    let mut after_lone_cr = false;
     for (idx, line) in rendered_lines.iter().enumerate() {
         out.push_str(line);
         let is_last = idx + 1 == count;
         if !is_last || trailing_newline {
-            let ending = origins
+            let mut ending = origins
                 .get(idx)
                 .copied()
                 .flatten()
                 .and_then(|orig_i| map.per_line.get(orig_i).copied().flatten())
                 .unwrap_or(map.dominant);
+            if after_lone_cr && line.is_empty() && ending == LineEnding::Lf {
+                // The line feed would join the carriage return before it, and the empty line
+                // would be gone.
+                ending = LineEnding::Cr;
+            }
             out.push_str(ending.as_str());
+            after_lone_cr = ending == LineEnding::Cr;
         }
     }
     out
 }
 
-/// Restore a uniform LF string using a single [`LineEnding`] and optional UTF-8 BOM.
-#[must_use]
-pub fn restore_text(normalized_lf: &str, ending: LineEnding, had_bom: bool) -> String {
-    let mut out = String::with_capacity(normalized_lf.len() + if had_bom { 3 } else { 0 });
-    if had_bom {
-        out.push('\u{FEFF}');
+/// Split LF-normalized text into its lines and whether the last one ends with a newline.
+///
+/// `"a\n"` and `"a"` both have one line, and `"a\n\n"` has two.
+pub(crate) fn split_lines(text: &str) -> (Vec<&str>, bool) {
+    if text.is_empty() {
+        return (Vec::new(), false);
     }
-    if ending == LineEnding::Lf {
-        out.push_str(normalized_lf);
-    } else {
-        let sep = ending.as_str();
-        for (idx, part) in normalized_lf.split('\n').enumerate() {
-            if idx > 0 {
-                out.push_str(sep);
-            }
-            out.push_str(part);
-        }
+    match text.strip_suffix('\n') {
+        Some(body) => (body.split('\n').collect(), true),
+        None => (text.split('\n').collect(), false),
     }
-    out
+}
+
+/// Append formatted text to `out`.
+pub(crate) fn push_fmt(out: &mut String, args: fmt::Arguments<'_>) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String is infallible"
+    )]
+    let _ = out.write_fmt(args);
 }

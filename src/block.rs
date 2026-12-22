@@ -1,59 +1,53 @@
-//! Pure-Rust, zero-unsafe structural block resolver for `PUT N*:`, `PUT >N*:`, and `CUT N*`.
+//! Structural block resolver for `PUT N*:`, `PUT >N*:`, and `CUT N*`.
+//!
+//! It reads the text and does not parse the language, so it refuses an anchor whenever the end of
+//! its block is not clear. A refusal costs another request, and a wrong end destroys code.
 //!
 //! Supports:
-//! - Brace-delimited languages (Rust, JS/TS, C/C++, Go, Java, C#, Kotlin, Swift, Zig, CSS, JSON, etc.)
-//!   with comment, string, template-literal, Rust raw-string, and Rust lifetime lexing, token-level
-//!   attribute/decorator/doc-comment attachment (never skipping declarations on the same line),
-//!   parameter-list `{}` exclusion (TypeScript object-type parameters), and compound-statement
-//!   continuation (`else`, `catch`, `finally`).
-//! - Indentation-delimited languages (Python, YAML, Nim, CoffeeScript) with `@decorator` attachment,
-//!   indentation-neutral comment lines, and multi-line parenthesized signature tracking.
-//! - Markdown ATX heading sections and fenced code blocks.
+//! - Brace-delimited languages (`braces`), with their comments and strings (`code`) and the
+//!   attributes, decorators and doc comments in front of a declaration (`annotations`).
+//! - Indentation-delimited languages (`indentation`): Python and YAML.
+//! - Markdown sections and fenced code blocks (`markdown`).
 
 mod annotations;
 mod braces;
+mod code;
 mod indentation;
+mod language;
 mod markdown;
-
-use std::path::Path;
 
 use self::{
     braces::resolve_brace_block,
     indentation::{resolve_python_block, resolve_yaml_block},
+    language::Language,
     markdown::resolve_markdown_block,
 };
 use crate::{
     error::{EditError, Rejection},
-    hash::split_addressable_file_lines,
-    types::{
-        Anchor, BlockMode, BlockOpKind, BlockResolution, BlockSpan, Cursor, Edit, PasteTarget,
-    },
+    text::split_lines,
+    types::{Anchor, BlockMode, BlockResolution, BlockSpan, Cursor, Edit, PasteTarget},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LangFamily {
-    Markdown,
-    Python,
-    Yaml,
-    Rust,
-    BraceGeneric,
+/// Lines before a closing delimiter in which the block around it is looked for.
+const MAX_HINT_LINES: usize = 400;
+
+/// The width of the white space at the start of a line.
+fn leading_indent(line: &str) -> usize {
+    line.bytes()
+        .map_while(|byte| match byte {
+            b' ' => Some(1),
+            b'\t' => Some(4),
+            _ => None,
+        })
+        .sum()
 }
 
-fn idx_to_line_no(idx: usize) -> u32 {
-    u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX)
-}
-
-fn detect_lang(path: &str) -> LangFamily {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("md" | "markdown" | "mdx") => LangFamily::Markdown,
-        Some("py" | "pyi" | "pyw" | "nim" | "coffee") => LangFamily::Python,
-        Some("yml" | "yaml") => LangFamily::Yaml,
-        Some("rs") => LangFamily::Rust,
-        _ => LangFamily::BraceGeneric,
+fn resolve_from(lines: &[&str], index: usize, language: Language) -> Result<BlockSpan, String> {
+    match language {
+        Language::Markdown => resolve_markdown_block(lines, index),
+        Language::Python => resolve_python_block(lines, index),
+        Language::Yaml => resolve_yaml_block(lines, index),
+        _ => resolve_brace_block(lines, index, language),
     }
 }
 
@@ -63,7 +57,7 @@ pub fn resolve_block_at(
     lf_text: &str,
     anchor_line: u32,
 ) -> Result<BlockSpan, EditError> {
-    let lines = split_addressable_file_lines(lf_text);
+    let lines = split_lines(lf_text).0;
     let total = lines.len();
     let Some(idx) = anchor_line.checked_sub(1).map(|zero| zero as usize) else {
         return Err(EditError::rejected(
@@ -98,16 +92,7 @@ pub fn resolve_block_at(
         ));
     }
 
-    let lang = detect_lang(path);
-    let resolved = match lang {
-        LangFamily::Markdown => resolve_markdown_block(&lines, idx),
-        LangFamily::Python => resolve_python_block(&lines, idx),
-        LangFamily::Yaml => resolve_yaml_block(&lines, idx),
-        LangFamily::Rust => resolve_brace_block(&lines, idx, true),
-        LangFamily::BraceGeneric => resolve_brace_block(&lines, idx, false),
-    };
-
-    match resolved {
+    match resolve_from(&lines, idx, Language::of_path(path)) {
         Ok(span) if span.end > span.start => Ok(span),
         Ok(span) => Err(EditError::rejected(
             Rejection::UnresolvedBlock,
@@ -132,16 +117,26 @@ pub fn resolve_block_at(
     }
 }
 
-/// Resolve all `Edit::Block` and `Edit::CutBlock` operations in `edits` into concrete
-/// `Insert`/`Delete`/`Cut`/`Paste` edits and record their [`BlockResolution`] metadata.
-pub fn resolve_block_edits(
+/// Replace the block edits in `edits` by edits of the lines that the blocks have, and return
+/// what each of them was resolved to.
+pub(crate) fn resolve_block_edits(
     path: &str,
     lf_text: &str,
-    edits: &[Edit],
+    edits: Vec<Edit>,
 ) -> Result<(Vec<Edit>, Vec<BlockResolution>), EditError> {
-    let mut out = Vec::with_capacity(edits.len());
     let mut resolutions = Vec::new();
+    let mut resolve = |anchor: Anchor| {
+        let span = resolve_block_at(path, lf_text, anchor.line)?;
+        resolutions.push(BlockResolution {
+            anchor_line: anchor.line,
+            start: span.start,
+            end: span.end,
+            kind: span.kind,
+        });
+        Ok::<_, EditError>((Anchor::new(span.start), Anchor::new(span.end)))
+    };
 
+    let mut out = Vec::with_capacity(edits.len());
     for edit in edits {
         match edit {
             Edit::Block {
@@ -150,122 +145,41 @@ pub fn resolve_block_edits(
                 lines,
                 register,
             } => {
-                let span = resolve_block_at(path, lf_text, anchor.line)?;
+                let (start, end) = resolve(anchor)?;
+                // Without a body the block edit pastes a register.
                 let is_paste = lines.is_empty();
-                let op = if is_paste {
-                    BlockOpKind::Paste
-                } else {
-                    BlockOpKind::Put
-                };
-                resolutions.push(BlockResolution {
-                    anchor_line: anchor.line,
-                    start: span.start,
-                    end: span.end,
-                    kind: span.kind,
-                    op,
-                    mode: *mode,
-                });
-
-                match (*mode, is_paste) {
-                    (BlockMode::Replace, true) => {
-                        out.push(Edit::Paste {
-                            at: PasteTarget::Span {
-                                start: Anchor::new(span.start),
-                                end: Anchor::new(span.end),
-                            },
-                            register: register.clone(),
-                        });
-                    }
-                    (BlockMode::InsertAfter, true) => {
-                        out.push(Edit::Paste {
-                            at: PasteTarget::Gap {
-                                cursor: Cursor::AfterAnchor(Anchor::new(span.end)),
-                            },
-                            register: register.clone(),
-                        });
-                    }
-                    (BlockMode::Replace, false) => {
-                        for row in lines {
-                            out.push(Edit::Insert {
-                                cursor: Cursor::BeforeAnchor(Anchor::new(span.start)),
-                                text: row.clone(),
-                                replacement: true,
-                                index: 0,
-                            });
-                        }
-                        for line_no in span.start..=span.end {
-                            out.push(Edit::Delete {
-                                anchor: Anchor::new(line_no),
-                                index: 0,
-                            });
-                        }
-                    }
-                    (BlockMode::InsertAfter, false) => {
-                        for row in lines {
-                            out.push(Edit::Insert {
-                                cursor: Cursor::AfterAnchor(Anchor::new(span.end)),
-                                text: row.clone(),
-                                replacement: false,
-                                index: 0,
-                            });
-                        }
+                match mode {
+                    BlockMode::Replace if is_paste => out.push(Edit::Paste {
+                        at: PasteTarget::Span { start, end },
+                        register,
+                    }),
+                    BlockMode::Replace => out.push(Edit::Replace { start, end, lines }),
+                    BlockMode::InsertAfter if is_paste => out.push(Edit::Paste {
+                        at: PasteTarget::Gap {
+                            cursor: Cursor::AfterAnchor(end),
+                        },
+                        register,
+                    }),
+                    BlockMode::InsertAfter => {
+                        out.extend(lines.into_iter().map(|text| Edit::Insert {
+                            cursor: Cursor::AfterAnchor(end),
+                            text,
+                            replacement: false,
+                        }));
                     }
                 }
             }
             Edit::CutBlock { anchor, register } => {
-                let span = resolve_block_at(path, lf_text, anchor.line)?;
-                resolutions.push(BlockResolution {
-                    anchor_line: anchor.line,
-                    start: span.start,
-                    end: span.end,
-                    kind: span.kind,
-                    op: BlockOpKind::Cut,
-                    mode: BlockMode::Replace,
-                });
+                let (start, end) = resolve(anchor)?;
                 out.push(Edit::Cut {
-                    start: Anchor::new(span.start),
-                    end: Anchor::new(span.end),
-                    register: register.clone(),
+                    start,
+                    end,
+                    register,
                 });
             }
-            other => out.push(other.clone()),
+            other => out.push(other),
         }
     }
-
-    let mut consumed = std::collections::BTreeSet::new();
-    for edit in &out {
-        match edit {
-            Edit::Delete { anchor, .. } => {
-                if !consumed.insert(anchor.line) {
-                    return Err(EditError::rejected(
-                        Rejection::Overlap,
-                        format!(
-                            "Resolved block edits overlap on line {}. Split or tighten overlapping operations.",
-                            anchor.line
-                        ),
-                    ));
-                }
-            }
-            Edit::Cut { start, end, .. }
-            | Edit::Paste {
-                at: PasteTarget::Span { start, end },
-                ..
-            } => {
-                for line in start.line..=end.line {
-                    if !consumed.insert(line) {
-                        return Err(EditError::rejected(
-                            Rejection::Overlap,
-                            format!(
-                                "Resolved block edits overlap on line {line}. Split or tighten overlapping operations."
-                            ),
-                        ));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
     Ok((out, resolutions))
 }
 
@@ -278,37 +192,20 @@ fn is_structural_closer_line(trimmed: &str) -> bool {
 }
 
 fn find_enclosing_hint(path: &str, lines: &[&str], anchor_line: u32) -> String {
-    let lang = detect_lang(path);
-    let mut best: Option<BlockSpan> = None;
-    for candidate in 1..anchor_line {
-        let idx = (candidate - 1) as usize;
-        let Some(&cand_line) = lines.get(idx) else {
-            continue;
-        };
-        let cand_trimmed = cand_line.trim();
-        if cand_trimmed.is_empty() || is_structural_closer_line(cand_trimmed) {
-            continue;
-        }
-        let span = match lang {
-            LangFamily::Markdown => resolve_markdown_block(lines, idx).ok(),
-            LangFamily::Python => resolve_python_block(lines, idx).ok(),
-            LangFamily::Yaml => resolve_yaml_block(lines, idx).ok(),
-            LangFamily::Rust => resolve_brace_block(lines, idx, true).ok(),
-            LangFamily::BraceGeneric => resolve_brace_block(lines, idx, false).ok(),
-        };
-        if let Some(sp) = span {
-            if sp.start < anchor_line && sp.end >= anchor_line && sp.end > sp.start {
-                let is_tighter = best.is_none_or(|prev| {
-                    (sp.end - sp.start) < (prev.end - prev.start)
-                        || ((sp.end - sp.start) == (prev.end - prev.start) && sp.start > prev.start)
-                });
-                if is_tighter {
-                    best = Some(sp);
-                }
-            }
-        }
-    }
-    if let Some(sp) = best {
+    let language = Language::of_path(path);
+    let anchor_idx = anchor_line.saturating_sub(1) as usize;
+    // Blocks are nested, so the nearest one that reaches the line is the tightest.
+    let enclosing = (anchor_idx.saturating_sub(MAX_HINT_LINES)..anchor_idx)
+        .rev()
+        .filter(|&index| {
+            lines.get(index).is_some_and(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty() && !is_structural_closer_line(trimmed)
+            })
+        })
+        .filter_map(|index| resolve_from(lines, index, language).ok())
+        .find(|span| span.end >= anchor_line);
+    if let Some(sp) = enclosing {
         format!(
             " Enclosing {} spans lines {}.={}. Use `PUT {}*:` to replace it or `PUT {}.={}:` for an explicit range.",
             sp.kind, sp.start, sp.end, sp.start, anchor_line, anchor_line

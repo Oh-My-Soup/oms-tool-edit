@@ -608,12 +608,8 @@ async fn security_confinement_blocks_readonly_root_stale_epoch_symlinks_and_git_
     assert!(matches!(err, SdkError::StaleEpoch(_)));
 }
 
-// ============================================================================
-// Astra 6.3 Code Review Regression Suite (C1, H1-H8, M1-M9, L1-L4)
-// ============================================================================
-
 #[tokio::test]
-async fn astra_c1_h2_multi_file_commit_failure_rolls_back_prior_files_and_store() {
+async fn failed_commit_restores_earlier_files_and_leaves_the_store_alone() {
     use std::{collections::HashMap, sync::Mutex};
 
     use async_trait::async_trait;
@@ -720,8 +716,8 @@ async fn astra_c1_h2_multi_file_commit_failure_rolls_back_prior_files_and_store(
 }
 
 #[tokio::test]
-async fn astra_h1_move_chain_and_two_file_swap_cycle() {
-    let ws = TempWorkspace::new("astra-h1-moves");
+async fn move_chain_and_two_file_swap() {
+    let ws = TempWorkspace::new("moves");
     fs::write(ws.dir.join("a.txt"), "A\n").unwrap();
     fs::write(ws.dir.join("b.txt"), "B\n").unwrap();
     fs::write(ws.dir.join("x.txt"), "X\n").unwrap();
@@ -777,12 +773,12 @@ MV x.txt
 }
 
 #[tokio::test]
-async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_size_cap() {
-    let ws = TempWorkspace::new("astra-h3-h4-h7-h8");
-    // H4: Mixed CRLF/LF file + lone CR file
+async fn verbatim_rows_mixed_line_ends_register_order_and_size_limit() {
+    let ws = TempWorkspace::new("verbatim");
+    // Mixed CRLF/LF file + lone CR file
     fs::write(ws.dir.join("mixed.txt"), b"one\r\ntwo\nthree\r\n").unwrap();
     fs::write(ws.dir.join("cr_only.txt"), b"first\rsecond\r").unwrap();
-    // H7: Interleaved clipboard files
+    // Interleaved clipboard files
     fs::write(ws.dir.join("a.txt"), "alpha\nbeta\n").unwrap();
     fs::write(ws.dir.join("b.txt"), "head\n").unwrap();
 
@@ -795,7 +791,7 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
     );
     let tool = HashlineEditTool::new();
 
-    // H3: Verbatim YAML numbered keys are NOT stripped
+    // Verbatim YAML numbered keys are NOT stripped
     let yaml_patch = "[example.yaml#NEW]\nPUT <1:\n+1: first\n+2: second\n+3: third\n";
     let out = tool
         .execute(
@@ -810,7 +806,7 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
         "1: first\n2: second\n3: third\n"
     );
 
-    // H4: Mixed CRLF/LF untouched line 2 keeps `\n`; lone CR file keeps `\r`!
+    // Mixed CRLF/LF untouched line 2 keeps `\n`; lone CR file keeps `\r`!
     let eol_patch = format!(
         "[mixed.txt#{}]\nPUT 3.=3:\n+THREE\n[cr_only.txt#{}]\nPUT 2.=2:\n+SECOND\n",
         file_hash("one\ntwo\nthree\n"),
@@ -837,7 +833,7 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
         b"first\rSECOND\r"
     );
 
-    // H7: Interleaved `[a] CUT 1.=1 @r` -> `[b] PUT >$ @r` -> `[a] CUT 2.=2 @r`:
+    // Interleaved `[a] CUT 1.=1 @r` -> `[b] PUT >$ @r` -> `[a] CUT 2.=2 @r`:
     // `b.txt` MUST receive `alpha` (NOT `beta`!)
     let tag_a = file_hash("alpha\nbeta\n");
     let tag_b = file_hash("head\n");
@@ -862,7 +858,7 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
     );
     assert_eq!(fs::read_to_string(ws.dir.join("a.txt")).unwrap(), "");
 
-    // H8: Oversized staged output (> 4 MiB) rejected BEFORE writing earlier section!
+    // Oversized staged output (> 4 MiB) rejected BEFORE writing earlier section!
     let huge_line = "x".repeat(oms_tool_edit::MAX_EDIT_FILE_BYTES + 10);
     let oversized_patch = format!(
         "[b.txt#{}]\nPUT 1.=1:\n+SHOULD_NOT_WRITE\n[huge.txt#NEW]\nPUT <1:\n+{huge_line}\n",
@@ -884,34 +880,34 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
 }
 
 #[test]
-fn astra_h5_h6_m3_m4_block_resolver_edge_cases() {
+fn blocks_end_with_their_statement() {
     use oms_tool_edit::{Rejection, resolve_block_at};
 
-    // H5: Inline attribute + single-line fn must NOT skip into fn second()!
+    // Inline attribute + single-line fn must NOT skip into fn second()!
     let rust_attr = "#[inline] fn first() {}\nfn second() {\n    work();\n}\n";
     let err = resolve_block_at("lib.rs", rust_attr, 1).unwrap_err();
     assert_eq!(err.kind, Rejection::UnresolvedBlock);
     assert!(err.message.contains("single-line construct"));
 
-    // H6: `if ... { ... } else { ... }` resolves the complete compound statement!
+    // `if ... { ... } else { ... }` resolves the complete compound statement!
     let rust_if_else = "if condition {\n    first();\n} else {\n    second();\n}\nlet after = 1;\n";
     let span = resolve_block_at("lib.rs", rust_if_else, 1).unwrap();
     assert_eq!((span.start, span.end), (1, 5));
 
-    // M3: Python dedented comment inside suite does NOT prematurely end the block!
+    // Python dedented comment inside suite does NOT prematurely end the block!
     let py_comment =
         "def example():\n    first()\n# explanatory comment\n    second()\n\nnext_statement()\n";
     let py_span = resolve_block_at("app.py", py_comment, 1).unwrap();
     assert_eq!((py_span.start, py_span.end), (1, 4));
 
-    // M4: TypeScript parameter object type `{ enabled: boolean }` is NOT mistaken for body!
+    // TypeScript parameter object type `{ enabled: boolean }` is NOT mistaken for body!
     let ts_fn = "function configure(\n    options: { enabled: boolean },\n) {\n    return options.enabled;\n}\n";
     let ts_span = resolve_block_at("cfg.ts", ts_fn, 1).unwrap();
     assert_eq!((ts_span.start, ts_span.end), (1, 5));
 }
 
 #[tokio::test]
-async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
+async fn final_lines_envelopes_echoes_and_created_files() {
     use oms_contracts::ToolProgressUpdate;
     use oms_sdk::ProgressSink;
     use oms_tool_edit::{
@@ -934,33 +930,30 @@ async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
         }
     }
 
-    // M1: Intentional blank final line without trailing newline + EOF insert
-    let m1_edits = vec![
+    // Intentional blank final line without trailing newline + EOF insert
+    let blank_edits = vec![
         Edit::Insert {
             cursor: Cursor::BeforeAnchor(Anchor::new(2)),
             text: String::new(),
             replacement: true,
-            index: 0,
         },
         Edit::Delete {
             anchor: Anchor::new(2),
-            index: 1,
         },
         Edit::Insert {
             cursor: Cursor::Eof,
             text: "c".to_owned(),
             replacement: false,
-            index: 2,
         },
     ];
-    let m1_res = apply_edits("a\nb", &m1_edits, None).unwrap();
-    assert_eq!(m1_res.text, "a\n\nc");
+    let blank_result = apply_edits("a\nb", &blank_edits, None).unwrap();
+    assert_eq!(blank_result.text, "a\n\nc");
 
-    // M5: Unpaired *** Begin Patch / *** End Patch rejected
+    // Unpaired *** Begin Patch / *** End Patch rejected
     assert!(parse_patch("*** Begin Patch\n[a.txt#NEW]\nPUT <1:\n+hi\n").is_err());
     assert!(parse_patch("[a.txt#NEW]\nPUT <1:\n+hi\n*** End Patch\n").is_err());
 
-    // M6: Public apply_edits does NOT mutate caller's clipboard on failure
+    // Public apply_edits does NOT mutate caller's clipboard on failure
     let mut clip = Clipboard::default();
     let fail_edits = vec![
         Edit::Cut {
@@ -977,52 +970,48 @@ async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
     assert!(apply_edits("line1\n", &fail_edits, Some(&mut clip)).is_err());
     assert!(!clip.named.contains_key("should_not_leak"));
 
-    // M9 & L2: unified_diff preserves terminal-newline diffs and emits bare `/dev/null`
+    // unified_diff preserves terminal-newline diffs and emits bare `/dev/null`
     let nl_diff = unified_diff("f.txt", "f.txt", "alpha", "alpha\n");
     assert!(nl_diff.contains("\\ No newline at end of file"));
     let new_diff = unified_diff("/dev/null", "new.txt", "", "hello\n");
     assert!(new_diff.contains("--- /dev/null\n+++ b/new.txt\n"));
     assert!(!new_diff.contains("a//dev/null"));
 
-    // L1: Independent two-line leading boundary echo detection
-    let l1_src = "alpha\nbravo\ncharlie\ndelta\n";
-    let l1_edits = vec![
+    // Independent two-line leading boundary echo detection
+    let echo_source = "alpha\nbravo\ncharlie\ndelta\n";
+    let echo_edits = vec![
         Edit::Insert {
             cursor: Cursor::BeforeAnchor(Anchor::new(3)),
             text: "alpha".to_owned(),
             replacement: true,
-            index: 0,
         },
         Edit::Insert {
             cursor: Cursor::BeforeAnchor(Anchor::new(3)),
             text: "bravo".to_owned(),
             replacement: true,
-            index: 1,
         },
         Edit::Insert {
             cursor: Cursor::BeforeAnchor(Anchor::new(3)),
             text: "replacement".to_owned(),
             replacement: true,
-            index: 2,
         },
         Edit::Delete {
             anchor: Anchor::new(3),
-            index: 3,
         },
         Edit::Delete {
             anchor: Anchor::new(4),
-            index: 4,
         },
     ];
-    let l1_err = apply_edits(l1_src, &l1_edits, None).unwrap_err();
-    assert_eq!(l1_err.kind, Rejection::AmbiguousBoundary);
+    let echo_error = apply_edits(echo_source, &echo_edits, None).unwrap_err();
+    assert_eq!(echo_error.kind, Rejection::AmbiguousBoundary);
 
-    // L4: `CUT` after `REM` rejected
+    // `CUT` after `REM` rejected
     let rem_then_cut = parse_patch("[a.txt#1234]\nREM\nCUT 1.=1 @saved\n").unwrap();
     assert!(rem_then_cut.sections[0].parse_body().is_err());
 
-    // M2 (BOM on #NEW), L3 (trailing Markdown spaces in summary), and M8 (post-commit progress fail)
-    let ws = TempWorkspace::new("astra-m2-m8-l3");
+    // Byte order mark in a new file, trailing spaces in the summary, and a progress sink that fails
+    // after the commit
+    let ws = TempWorkspace::new("created");
     let fence = LiveEpochFence::initial();
     let broker = Arc::new(ConfinedFsCapBroker::new(fence.clone()));
     broker.register_root(
@@ -1048,15 +1037,15 @@ async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
     let out = tool
         .execute(make_invocation(bom_md_patch, None, &fence), ctx)
         .await
-        .expect("M8: post-commit progress error must NOT fail a committed edit");
+        .expect("post-commit progress error must NOT fail a committed edit");
     assert!(!out.is_error);
     assert!(out.details_json["progress_warning"].is_string());
 
-    // M2: Creation tag must match canonical BOM-stripped file_hash!
+    // Creation tag must match canonical BOM-stripped file_hash!
     let expected_tag = file_hash("hello  \n");
     assert_eq!(out.details_json["files"][0]["new_tag"], expected_tag);
 
-    // L3: Final numbered line in summary preserves trailing two spaces!
+    // Final numbered line in summary preserves trailing two spaces!
     assert!(
         first_text(&out).ends_with("1:hello  "),
         "expected trailing two spaces preserved, got: {:?}",

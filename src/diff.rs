@@ -1,23 +1,17 @@
 //! Compact unified diff generator (terminal-newline aware, clean `/dev/null` headers)
 //! and post-edit hashline context hunk formatter.
 
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::collections::BTreeSet;
 
 use crate::{
-    apply::split_content_and_trailing_nl,
-    hash::{format_hashline_header, split_addressable_file_lines},
+    hash::format_hashline_header,
+    listing::push_numbered_lines,
+    text::{push_fmt, split_lines},
+    types::saturating_u32,
 };
 
 const CONTEXT_LINES: usize = 3;
 const MAX_LCS_CELLS: usize = 2_000_000;
-
-fn push_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "fmt::Write for String is infallible"
-    )]
-    let _ = out.write_fmt(args);
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffOp<'a> {
@@ -34,8 +28,8 @@ pub fn unified_diff(old_path: &str, new_path: &str, old_lf: &str, new_lf: &str) 
         return String::new();
     }
 
-    let (old_lines, old_has_nl) = split_content_and_trailing_nl(old_lf);
-    let (new_lines, new_has_nl) = split_content_and_trailing_nl(new_lf);
+    let (old_lines, old_has_nl) = split_lines(old_lf);
+    let (new_lines, new_has_nl) = split_lines(new_lf);
 
     let mut ops = compute_diff_ops(&old_lines, &new_lines);
     let nl_differs = !old_lines.is_empty() && !new_lines.is_empty() && old_has_nl != new_has_nl;
@@ -154,55 +148,41 @@ pub fn unified_diff(old_path: &str, new_path: &str, old_lf: &str, new_lf: &str) 
 
 /// Format fresh `[path#NEW_TAG]` + numbered lines around `changed_spans` so follow-up
 /// edits can chain immediately without re-reading the file.
+///
+/// Returns the lines that the text shows, which `budget` limits.
 #[must_use]
-pub fn format_updated_hunks(
+pub(crate) fn format_updated_hunks(
     path: &str,
     new_tag: &str,
     new_lf: &str,
     changed_spans: &[(u32, u32)],
+    budget: &mut usize,
 ) -> (String, BTreeSet<u32>) {
-    let lines = split_addressable_file_lines(new_lf);
-    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
-    let mut shown = BTreeSet::new();
-
-    if total == 0 {
-        return (format_hashline_header(path, new_tag), shown);
-    }
-
-    if changed_spans.is_empty() {
-        for line_no in 1..=total.min(20) {
-            shown.insert(line_no);
-        }
-    } else {
-        for &(start, end) in changed_spans {
-            let lo = start.saturating_sub(2).max(1);
-            let hi = end.saturating_add(2).min(total);
-            for line_no in lo..=hi {
-                shown.insert(line_no);
-            }
-        }
-    }
-
+    let (lines, _) = split_lines(new_lf);
+    let total = saturating_u32(lines.len());
     let mut out = format_hashline_header(path, new_tag);
-    let mut prev: Option<u32> = None;
-    for &line_no in &shown {
-        if let Some(prev_no) = prev {
-            if line_no > prev_no + 1 {
-                out.push_str("\n…");
-            }
-        } else if line_no > 1 {
-            out.push_str("\n…");
-        }
-        let text = lines.get((line_no - 1) as usize).copied().unwrap_or("");
-        push_fmt(&mut out, format_args!("\n{line_no}:{text}"));
-        prev = Some(line_no);
-    }
-    if let Some(last) = prev {
-        if last < total {
-            out.push_str("\n…");
-        }
+    if total == 0 {
+        return (out, BTreeSet::new());
     }
 
+    let wanted: BTreeSet<u32> = if changed_spans.is_empty() {
+        (1..=total.min(20)).collect()
+    } else {
+        changed_spans
+            .iter()
+            .flat_map(|&(start, end)| {
+                start.saturating_sub(2).max(1)..=end.saturating_add(2).min(total)
+            })
+            .collect()
+    };
+
+    if wanted.first().is_some_and(|&first| first > 1) {
+        out.push_str("\n…");
+    }
+    let shown = push_numbered_lines(&mut out, &lines, &wanted, |_| "", budget);
+    if shown.len() == wanted.len() && wanted.last().is_some_and(|&last| last < total) {
+        out.push_str("\n…");
+    }
     (out, shown)
 }
 

@@ -1,11 +1,15 @@
-//! Concrete verbatim hashline edit applier with explicit terminal-newline tracking,
-//! transactional clipboard staging, per-line origin tracking, and boundary-echo detection.
+//! Applies line edits verbatim to the text of a file, and refuses bodies that repeat the lines
+//! around the range they replace.
+
+use std::collections::BTreeSet;
 
 use crate::{
-    clipboard::resolve_clipboard_edits,
+    budget::{ByteBudget, MAX_STAGED_BYTES},
+    clipboard::{line_out_of_range, resolve_clipboard_edits},
     error::{EditError, Rejection},
     store::Clipboard,
-    types::{ApplyResult, Cursor, Edit},
+    text::split_lines,
+    types::{ApplyResult, Cursor, Edit, saturating_u32},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,162 +20,77 @@ enum Slot {
     After,
 }
 
-/// Split LF-normalized text into `(addressable_lines, had_trailing_newline)` cleanly without
-/// sentinel ambiguity between an intentional empty final line and a trailing newline.
-pub(crate) fn split_content_and_trailing_nl(text: &str) -> (Vec<&str>, bool) {
-    if text.is_empty() {
-        return (Vec::new(), false);
-    }
-    if let Some(body) = text.strip_suffix('\n') {
-        (body.split('\n').collect(), true)
-    } else {
-        (text.split('\n').collect(), false)
-    }
-}
-
-/// Rendered output including per-line original index provenance for lossless mixed-EOL restoration.
+/// The lines of a file after its edits.
 #[derive(Debug, Clone)]
-pub struct DetailedApplyResult {
-    pub apply: ApplyResult,
-    pub rendered_lines: Vec<String>,
-    pub line_origins: Vec<Option<usize>>,
-    pub trailing_newline: bool,
+pub(crate) struct AppliedEdits {
+    pub(crate) lines: Vec<String>,
+    /// For each line the index that it had before, `None` for a line of the patch.
+    pub(crate) origins: Vec<Option<usize>>,
+    pub(crate) trailing_newline: bool,
+    /// Ranges of `lines` that the edits touched.
+    pub(crate) changed_spans: Vec<(u32, u32)>,
 }
 
-fn usize_to_u32(val: usize) -> u32 {
-    u32::try_from(val).unwrap_or(u32::MAX)
-}
-
-/// Apply parsed edits (with blocks already resolved) verbatim to LF-normalized `text`.
+/// Apply edits (with blocks already resolved) verbatim to LF-normalized `text`.
 ///
-/// Clipboard updates are staged transactionally and published to `clipboard` ONLY if
-/// validation, boundary checks, and rendering succeed.
+/// `clipboard` is updated only if the edits apply.
 pub fn apply_edits(
     text: &str,
     edits: &[Edit],
     clipboard: Option<&mut Clipboard>,
 ) -> Result<ApplyResult, EditError> {
-    apply_edits_detailed(text, edits, clipboard).map(|detailed| detailed.apply)
+    let (lines, trailing_newline) = split_lines(text);
+    let mut staged = clipboard.as_deref().cloned().unwrap_or_default();
+    let line_edits = resolve_clipboard_edits(
+        edits.to_vec(),
+        &lines,
+        trailing_newline,
+        &mut staged,
+        &mut ByteBudget::new(MAX_STAGED_BYTES),
+    )?;
+    let applied = apply_line_edits(&lines, trailing_newline, &line_edits)?;
+    if let Some(clipboard) = clipboard {
+        *clipboard = staged;
+    }
+    let mut text = applied.lines.join("\n");
+    if applied.trailing_newline {
+        text.push('\n');
+    }
+    Ok(ApplyResult { text })
 }
 
-/// Same as [`apply_edits`], additionally returning per-line original indices and explicit
-/// trailing-newline state so callers can restore mixed per-line endings losslessly.
-pub fn apply_edits_detailed(
-    text: &str,
+/// Apply [`Edit::Insert`] and [`Edit::Delete`] to the lines of a file. All line numbers are those
+/// before the first edit.
+pub(crate) fn apply_line_edits(
+    lines: &[&str],
+    trailing_newline: bool,
     edits: &[Edit],
-    clipboard: Option<&mut Clipboard>,
-) -> Result<DetailedApplyResult, EditError> {
-    let (content_lines, had_trailing_nl) = split_content_and_trailing_nl(text);
+) -> Result<AppliedEdits, EditError> {
+    validate_bounds(edits, lines.len())?;
+    check_boundary_echoes(edits, lines)?;
+    Ok(render(lines, trailing_newline, edits))
+}
 
-    if edits.is_empty() {
-        let rendered_lines: Vec<String> = content_lines
-            .iter()
-            .map(|line| (*line).to_owned())
-            .collect();
-        let line_origins: Vec<Option<usize>> = (0..content_lines.len()).map(Some).collect();
-        return Ok(DetailedApplyResult {
-            apply: ApplyResult {
-                text: text.to_owned(),
-                ..ApplyResult::default()
-            },
-            rendered_lines,
-            line_origins,
-            trailing_newline: had_trailing_nl,
-        });
-    }
-
-    // Stage clipboard mutations on a fork so errors NEVER mutate the caller's clipboard.
-    let mut staged_clipboard = clipboard
-        .as_deref()
-        .map_or_else(Clipboard::default, Clipboard::fork);
-
-    let mut target = resolve_clipboard_edits(edits, &content_lines, &mut staged_clipboard)?;
-
-    let max_line = content_lines.len();
-    // Allow legacy phantom-line end-of-range delete if file had a trailing newline (line `max_line + 1`)
-    // ONLY on deletes (never on replacement start), matching upstream phantom-line leniency.
-    if had_trailing_nl {
-        let phantom = usize_to_u32(max_line + 1);
-        if target.iter().any(|edit| {
-            matches!(
-                edit,
-                Edit::Insert {
-                    cursor: Cursor::BeforeAnchor(anchor),
-                    replacement: true,
-                    ..
-                } if anchor.line == phantom
-            )
-        }) {
-            return Err(EditError::rejected(
-                Rejection::OutOfRange,
-                format!("Line {phantom} does not exist (file has {max_line} lines)."),
-            ));
-        }
-        target
-            .retain(|edit| !matches!(edit, Edit::Delete { anchor, .. } if anchor.line == phantom));
-    }
-
-    for (index, edit) in target.iter_mut().enumerate() {
-        match edit {
-            Edit::Insert { index: idx, .. } | Edit::Delete { index: idx, .. } => {
-                *idx = usize_to_u32(index);
-            }
+fn validate_bounds(edits: &[Edit], max_line: usize) -> Result<(), EditError> {
+    for edit in edits {
+        let line = match edit {
+            Edit::Delete { anchor }
+            | Edit::Insert {
+                cursor: Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor),
+                ..
+            } => anchor.line,
+            Edit::Insert {
+                cursor: Cursor::Bof | Cursor::Eof,
+                ..
+            } => continue,
             _ => {
                 return Err(EditError::apply(
                     "Internal error: non-concrete edit reached apply pass.",
                 ));
             }
-        }
-    }
-
-    validate_bounds(&target, max_line)?;
-    check_boundary_echoes(&target, &content_lines)?;
-
-    let mut changed_spans = Vec::new();
-    let (rendered_lines, line_origins, trailing_newline, first_changed_line) =
-        render(&content_lines, had_trailing_nl, &target, &mut changed_spans);
-
-    let mut rendered_lf = rendered_lines.join("\n");
-    if trailing_newline && !rendered_lines.is_empty() {
-        rendered_lf.push('\n');
-    }
-
-    // Commit staged clipboard only after all checks & rendering succeeded.
-    if let Some(caller_clip) = clipboard {
-        *caller_clip = staged_clipboard;
-    }
-
-    Ok(DetailedApplyResult {
-        apply: ApplyResult {
-            text: rendered_lf,
-            first_changed_line,
-            changed_spans,
-            warnings: Vec::new(),
-            block_resolutions: Vec::new(),
-        },
-        rendered_lines,
-        line_origins,
-        trailing_newline,
-    })
-}
-
-fn validate_bounds(edits: &[Edit], max_line: usize) -> Result<(), EditError> {
-    for edit in edits {
-        let anchor_line = match edit {
-            Edit::Delete { anchor, .. }
-            | Edit::Insert {
-                cursor: Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor),
-                ..
-            } => Some(anchor.line),
-            _ => None,
         };
-        if let Some(line) = anchor_line {
-            if line == 0 || (line as usize) > max_line {
-                return Err(EditError::rejected(
-                    Rejection::OutOfRange,
-                    format!("Line {line} does not exist (file has {max_line} lines)."),
-                ));
-            }
+        if line == 0 || (line as usize) > max_line {
+            return Err(line_out_of_range(line, max_line));
         }
     }
     Ok(())
@@ -182,6 +101,14 @@ fn validate_bounds(edits: &[Edit], max_line: usize) -> Result<(), EditError> {
 /// `M+1` at the bottom of the replacement body.
 fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError> {
     let max_line = lines.len();
+    let deleted: BTreeSet<u32> = edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::Delete { anchor } => Some(anchor.line),
+            _ => None,
+        })
+        .collect();
+    let is_deleted = |line: u32| deleted.contains(&line);
     let line_at = |line_no: u32| -> Option<&str> {
         line_no
             .checked_sub(1)
@@ -218,7 +145,7 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
         let mut del_start = start_anchor.line;
         let mut del_end = start_anchor.line;
         let mut del_count = 0usize;
-        while let Some(Edit::Delete { anchor, .. }) = edits.get(idx) {
+        while let Some(Edit::Delete { anchor }) = edits.get(idx) {
             if del_count == 0 {
                 del_start = anchor.line;
                 del_end = anchor.line;
@@ -239,7 +166,7 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
 
         // Single-line adjacent boundary echoes.
         let one_line_leading = del_start > 1
-            && !is_line_deleted(edits, del_start - 1)
+            && !is_deleted(del_start - 1)
             && matches!(
                 (
                     payload.first().copied(),
@@ -253,7 +180,7 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
             );
 
         let one_line_trailing = (del_end as usize) < max_line
-            && !is_line_deleted(edits, del_end + 1)
+            && !is_deleted(del_end + 1)
             && matches!(
                 (
                     payload.last().copied(),
@@ -269,8 +196,8 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
         // Independent two-line ordered adjacent boundary echoes (evaluated independently of
         // one-line matches so `payload[0..2] == lines[del_start-3..del_start-1]` fires properly!).
         let two_line_leading = del_start > 2
-            && !is_line_deleted(edits, del_start - 2)
-            && !is_line_deleted(edits, del_start - 1)
+            && !is_deleted(del_start - 2)
+            && !is_deleted(del_start - 1)
             && matches!(
                 (
                     payload.first().copied(),
@@ -284,9 +211,9 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
                         && pay1 == prev1
             );
 
-        let two_line_trailing = ((del_end + 2) as usize) <= max_line
-            && !is_line_deleted(edits, del_end + 1)
-            && !is_line_deleted(edits, del_end + 2)
+        let two_line_trailing = (del_end as usize).saturating_add(2) <= max_line
+            && !is_deleted(del_end + 1)
+            && !is_deleted(del_end + 2)
             && matches!(
                 (
                     payload
@@ -345,12 +272,6 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
     Ok(())
 }
 
-fn is_line_deleted(edits: &[Edit], line: u32) -> bool {
-    edits
-        .iter()
-        .any(|edit| matches!(edit, Edit::Delete { anchor, .. } if anchor.line == line))
-}
-
 fn is_significant_echo_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.len() < 4 {
@@ -363,15 +284,11 @@ fn is_significant_echo_line(line: &str) -> bool {
 
 /// Ascending single-pass verbatim renderer preserving explicit terminal-newline state and
 /// original 0-based line provenance for every untouched line.
-fn render<'a>(
-    original: &[&'a str],
-    had_trailing_nl: bool,
-    edits: &'a [Edit],
-    spans: &mut Vec<(u32, u32)>,
-) -> (Vec<String>, Vec<Option<usize>>, bool, Option<u32>) {
+fn render<'a>(original: &[&'a str], had_trailing_nl: bool, edits: &'a [Edit]) -> AppliedEdits {
+    let mut spans: Vec<(u32, u32)> = Vec::new();
     let touched = |before: usize, after: usize| {
-        let before_u32 = usize_to_u32(before);
-        let after_u32 = usize_to_u32(after);
+        let before_u32 = saturating_u32(before);
+        let after_u32 = saturating_u32(after);
         if after > before {
             (before_u32.saturating_add(1), after_u32)
         } else {
@@ -379,7 +296,6 @@ fn render<'a>(
         }
     };
 
-    let mut first = None;
     let mut bof: Vec<&'a str> = Vec::new();
     let mut eof: Vec<&'a str> = Vec::new();
     let mut anchored: Vec<(u32, Slot, &'a str)> = Vec::new();
@@ -414,7 +330,7 @@ fn render<'a>(
                 };
                 anchored.push((anchor.line, slot, text.as_str()));
             }
-            Edit::Delete { anchor, .. } => anchored.push((anchor.line, Slot::Delete, "")),
+            Edit::Delete { anchor } => anchored.push((anchor.line, Slot::Delete, "")),
             _ => {}
         }
     }
@@ -461,7 +377,6 @@ fn render<'a>(
         }
         spans.push(touched(before, out_lines.len()));
         copied = index + 1;
-        first.get_or_insert(line);
     }
 
     for (offset, &orig_text) in original.get(copied..).unwrap_or(&[]).iter().enumerate() {
@@ -472,7 +387,7 @@ fn render<'a>(
     let was_empty = original.is_empty();
 
     if !bof.is_empty() {
-        let count = usize_to_u32(bof.len());
+        let count = saturating_u32(bof.len());
         let mut new_lines: Vec<String> = bof.iter().map(|row| (*row).to_owned()).collect();
         let mut new_origins: Vec<Option<usize>> = vec![None; bof.len()];
         new_lines.extend(out_lines);
@@ -480,11 +395,10 @@ fn render<'a>(
         out_lines = new_lines;
         out_origins = new_origins;
 
-        for span in spans.iter_mut() {
+        for span in &mut spans {
             *span = (span.0 + count, span.1 + count);
         }
         spans.push((1, count));
-        first = Some(1);
     }
 
     if !eof.is_empty() {
@@ -494,10 +408,9 @@ fn render<'a>(
             out_lines.push(row.to_owned());
             out_origins.push(None);
         }
-        let at_u32 = usize_to_u32(at);
-        let end_u32 = usize_to_u32(at + count - 1);
+        let at_u32 = saturating_u32(at);
+        let end_u32 = saturating_u32(at + count - 1);
         spans.push((at_u32, end_u32));
-        first = Some(first.map_or(at_u32, |old| old.min(at_u32)));
     }
 
     // Preserve the original terminal newline state explicitly:
@@ -513,5 +426,10 @@ fn render<'a>(
         had_trailing_nl
     };
 
-    (out_lines, out_origins, trailing_newline, first)
+    AppliedEdits {
+        lines: out_lines,
+        origins: out_origins,
+        trailing_newline,
+        changed_spans: spans,
+    }
 }

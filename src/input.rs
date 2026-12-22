@@ -16,7 +16,7 @@ use crate::{
 
 /// Tag mode parsed from `[PATH#TAG]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SectionTag {
+pub(crate) enum SectionTag {
     /// Expected 4-hex uppercase snapshot hash of an existing file.
     Hash(String),
     /// Explicit new-file sentinel `[PATH#NEW]`.
@@ -26,10 +26,10 @@ pub enum SectionTag {
 /// One parsed file section in authored document order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchSection {
-    pub path: String,
-    pub tag: SectionTag,
-    pub header_line: u32,
-    pub tokens: Vec<Token>,
+    pub(crate) path: String,
+    pub(crate) tag: SectionTag,
+    pub(crate) header_line: u32,
+    pub(crate) tokens: Vec<Token>,
 }
 
 impl PatchSection {
@@ -40,7 +40,7 @@ impl PatchSection {
 
     /// True if the section contains only a header with zero operations.
     #[must_use]
-    pub fn is_header_only(&self) -> bool {
+    pub(crate) fn is_header_only(&self) -> bool {
         self.tokens
             .iter()
             .all(|tok| matches!(tok, Token::Blank { .. }))
@@ -48,7 +48,7 @@ impl PatchSection {
 
     /// Collect all explicit 1-indexed anchor lines referenced in this section.
     #[must_use]
-    pub fn collect_anchor_lines(&self) -> Vec<u32> {
+    pub(crate) fn collect_anchor_lines(&self) -> Vec<u32> {
         let mut lines = Vec::new();
         for tok in &self.tokens {
             if let Token::OpBlock { target, .. } = tok {

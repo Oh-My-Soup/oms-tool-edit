@@ -22,10 +22,10 @@ use crate::{
 pub const EDIT_TOOL_ID: &str = "edit";
 
 /// Default root handle advertised in `HashlineEditTool::descriptor` and used when omitted.
-pub const DEFAULT_ROOT_HANDLE: &str = "workspace";
+pub(crate) const DEFAULT_ROOT_HANDLE: &str = "workspace";
 
 /// Concise hashline tool instructions surfaced to LLMs via `ToolDescriptor::description`.
-pub const HASHLINE_TOOL_DESCRIPTION: &str = "\
+const HASHLINE_TOOL_DESCRIPTION: &str = "\
 Apply surgical, hash-anchored edits to workspace files using the Hashline DSL. \
 Each file section starts with `[PATH#TAG]` where `TAG` is the 4-hex snapshot tag from `read_file` \
 (or `[PATH#NEW]` to create a new file exclusively). Operations: \
@@ -48,7 +48,6 @@ struct EditToolInput {
 #[derive(Debug, Clone)]
 pub struct HashlineEditTool {
     store: EditStore,
-    default_root_handle: String,
 }
 
 impl Default for HashlineEditTool {
@@ -63,24 +62,13 @@ impl HashlineEditTool {
     pub fn new() -> Self {
         Self {
             store: EditStore::new(),
-            default_root_handle: DEFAULT_ROOT_HANDLE.to_owned(),
         }
     }
 
     /// Create a `HashlineEditTool` sharing `store` (e.g. with a read observer in `oms-next`).
     #[must_use]
     pub fn with_store(store: EditStore) -> Self {
-        Self {
-            store,
-            default_root_handle: DEFAULT_ROOT_HANDLE.to_owned(),
-        }
-    }
-
-    /// Override the fallback root handle used when callers omit `root_handle`.
-    #[must_use]
-    pub fn with_default_root_handle(mut self, handle: impl Into<String>) -> Self {
-        self.default_root_handle = handle.into();
-        self
+        Self { store }
     }
 
     /// Borrow the underlying [`EditStore`].
@@ -111,9 +99,8 @@ fn extract_fencing_epochs(
     clippy::expect_used,
     reason = "DEFAULT_ROOT_HANDLE is a constant valid handle id"
 )]
-fn resolved_default_handle(configured: &str) -> ResourceHandleId {
-    ResourceHandleId::new(configured)
-        .unwrap_or_else(|_| ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static handle"))
+fn default_root_handle() -> ResourceHandleId {
+    ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static handle")
 }
 
 fn edit_capabilities(root_handle: ResourceHandleId) -> Vec<CapabilitySpec> {
@@ -147,7 +134,7 @@ fn workspace_write_footprint(root_handle: ResourceHandleId) -> ConflictFootprint
 #[async_trait]
 impl Tool for HashlineEditTool {
     fn descriptor(&self) -> ToolDescriptor {
-        let root_handle = resolved_default_handle(&self.default_root_handle);
+        let root_handle = default_root_handle();
         ToolDescriptor {
             tool_id: EDIT_TOOL_ID.to_owned(),
             description: HASHLINE_TOOL_DESCRIPTION.to_owned(),
@@ -186,7 +173,7 @@ impl Tool for HashlineEditTool {
             .and_then(serde_json::Value::as_str)
         {
             Some(raw) => ResourceHandleId::new(raw)?,
-            None => resolved_default_handle(&self.default_root_handle),
+            None => default_root_handle(),
         };
         Ok(edit_capabilities(handle))
     }
@@ -196,7 +183,7 @@ impl Tool for HashlineEditTool {
             .get("root_handle")
             .and_then(serde_json::Value::as_str)
             .and_then(|raw| ResourceHandleId::new(raw).ok())
-            .unwrap_or_else(|| resolved_default_handle(&self.default_root_handle));
+            .unwrap_or_else(default_root_handle);
         Some(workspace_write_footprint(handle))
     }
 
@@ -214,11 +201,10 @@ impl Tool for HashlineEditTool {
         let input: EditToolInput = serde_json::from_value(invocation.arguments_json.clone())
             .map_err(|err| SdkError::InvalidArgument(format!("invalid edit arguments: {err}")))?;
 
-        let raw_handle = input
-            .root_handle
-            .as_deref()
-            .unwrap_or(&self.default_root_handle);
-        let root_handle = ResourceHandleId::new(raw_handle)?;
+        let root_handle = match input.root_handle {
+            Some(raw) => ResourceHandleId::new(raw)?,
+            None => default_root_handle(),
+        };
         let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
 
         ctx.progress
@@ -241,6 +227,7 @@ impl Tool for HashlineEditTool {
             lease_epoch,
             policy_epoch,
             capability_epoch,
+            ctx.cancel,
         );
 
         match apply_patch_transactional(&input.patch, &backend, &self.store).await {
@@ -269,7 +256,8 @@ impl Tool for HashlineEditTool {
                             "removed": file.removed,
                             "old_tag": file.old_tag,
                             "new_tag": file.new_tag,
-                            "warnings": file.warnings,
+                            // Part of the output format. An edit either applies or is refused.
+                            "warnings": [],
                         })
                     })
                     .collect();

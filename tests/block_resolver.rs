@@ -1,0 +1,175 @@
+//! Which lines `N*` stands for, and when it is refused.
+
+use oms_tool_edit::{Rejection, resolve_block_at};
+
+fn block(path: &str, text: &str, line: u32) -> (u32, u32) {
+    let span = resolve_block_at(path, text, line)
+        .unwrap_or_else(|error| panic!("{path}:{line}: {error}\n{text}"));
+    (span.start, span.end)
+}
+
+#[track_caller]
+fn refused(path: &str, text: &str, line: u32) -> String {
+    match resolve_block_at(path, text, line) {
+        Ok(span) => panic!("{path}:{line} is {}.={}\n{text}", span.start, span.end),
+        Err(error) => {
+            assert_eq!(error.kind, Rejection::UnresolvedBlock, "{error}");
+            error.message
+        }
+    }
+}
+
+#[test]
+fn a_statement_without_a_block_does_not_take_the_next_one() {
+    let json =
+        "{\n  \"name\": \"x\",\n  \"tags\": [1, 2],\n  \"scripts\": {\n    \"a\": \"b\"\n  }\n}\n";
+    refused("package.json", json, 2);
+    refused("package.json", json, 3);
+    assert_eq!(block("package.json", json, 4), (4, 6));
+
+    refused("a.rs", "match x {\n    A => 1,\n    B => {\n    }\n}\n", 2);
+    refused("a.go", "x := 1\nif x {\n}\n", 1);
+    refused("a.js", "it(\"a\", () => {\n})\nfunction f() {\n}\n", 1);
+    refused("a.c", "#include <stdio.h>\nint main(void) {\n}\n", 1);
+    refused("a.c", "MODULE_LICENSE(\"GPL\")\nint main(void) {\n}\n", 1);
+    refused(
+        "a.cpp",
+        "struct S {\npublic:\n    void f() {\n    }\n};\n",
+        2,
+    );
+    refused("a.html", "<style>\n  .a {\n  }\n</style>\n", 1);
+}
+
+#[test]
+fn a_header_can_have_several_lines() {
+    let rust = "impl<T> Foo for Bar<T>\nwhere\n    T: Baz,\n{\n}\n";
+    assert_eq!(block("a.rs", rust, 1), (1, 5));
+    assert_eq!(
+        block("a.rs", "fn f() -> [u8; 2] {\n    [1, 2]\n}\n", 1),
+        (1, 3)
+    );
+    assert_eq!(
+        block("a.go", "func f() interface{} {\n\treturn 1\n}\n", 1),
+        (1, 3)
+    );
+    assert_eq!(
+        block("a.cpp", "template <typename T>\nclass A {\n};\n", 1),
+        (1, 3)
+    );
+    assert_eq!(block("a.cs", "[Test]\npublic void F()\n{\n}\n", 1), (1, 4));
+    assert_eq!(block("a.css", "h1,\nh2 {\n  color: red;\n}\n", 1), (1, 4));
+    assert_eq!(
+        block("a.rs", "const A: [u8; 1] = [\n    1,\n];\n", 1),
+        (1, 3)
+    );
+    assert_eq!(block("a.rs", "// Note.\nfn f() {\n}\n", 1), (1, 3));
+}
+
+#[test]
+fn braces_in_strings_and_comments_do_not_count() {
+    for (path, body) in [
+        (
+            "a.rs",
+            "let c = ['{', '\\'', '\\u{7d}']; let s = \"{\n{\"; // {",
+        ),
+        ("a.rs", "let r = br##\"}\"#}\"##; fn g<'a>(x: &'a str) {}"),
+        (
+            "a.js",
+            "s.split(/}/); s.replace(/[/}]\"/g, '{'); // don't {",
+        ),
+        ("a.ts", "return `${a ? `}` : { b: '}' }.b} { ${c}`"),
+        ("a.go", "p := `C:\\`; q := '{'"),
+        ("a.go", "p := `\n}\n`"),
+        ("a.java", "String s = \"\"\"\n  \"}\" {\n  \"\"\";"),
+        ("a.cs", "var p = @\"C:\\\"; var q = @\"\"\"{\";"),
+        (
+            "a.cpp",
+            "auto r = R\"x({\"a\": \"}\"})\" })x\"; int n = 1'000;",
+        ),
+        ("a.sh", "y=${x//a/b} # don't }"),
+        ("a.sh", "[ $# -gt 0 ] && echo \\\""),
+        ("a.css", "background: url(http://x/y);"),
+        ("a.zig", "const s =\n    \\\\ } \"\n;"),
+        ("a.kt", "val s = \"\"\"{\"\"\" /* { /* } */ { */"),
+    ] {
+        let text = format!("f() {{\n{body}\n}}\nnext {{\n}}\n");
+        let end = u32::try_from(body.lines().count()).unwrap() + 2;
+        assert_eq!(block(path, &text, 1), (1, end), "{text}");
+    }
+    assert_eq!(
+        block(
+            "a.css",
+            ".a { background: url(//x/y); color: red }\n.b {\n}\n",
+            2
+        ),
+        (2, 3)
+    );
+}
+
+#[test]
+fn an_unclear_end_is_refused() {
+    let jsx =
+        "function F() {\n  return <p>Don't</p>;\n}\nfunction G() {\n  return <p>Can't</p>;\n}\n";
+    assert!(refused("a.tsx", jsx, 1).contains("line 2 has a quote that is not closed"));
+    refused("a.sh", "f() {\ncat <<EOF\n}\nEOF\n}\n", 1);
+    refused(
+        "a.ts",
+        "function f(): {\n  a: number\n} {\n  return x;\n}\n",
+        1,
+    );
+    refused("a.rs", "fn f() {\n    /* {\n}\n", 1);
+}
+
+#[test]
+fn clauses_belong_to_the_block_before_them() {
+    let commented = "if (a) {\n}\n// Otherwise.\nelse {\n}\nb();\n";
+    assert_eq!(block("a.js", commented, 1), (1, 5));
+    assert_eq!(
+        block("a.js", "try {\n} catch (e) {\n}\nfinally {\n}\n", 1),
+        (1, 5)
+    );
+    let promise = "class P {\n  then(f) {\n  }\n  catch(f) {\n  }\n}\n";
+    assert_eq!(block("a.js", promise, 2), (2, 3));
+
+    let python = "if a:\n    b()\nelif c:\n    d()\nelse:\n    e()\n    # Done.\nf()\n";
+    assert_eq!(block("a.py", python, 1), (1, 7));
+    assert_eq!(block("a.py", python, 3), (3, 4));
+    assert_eq!(
+        block("a.py", "try:\n    a()\nexcept E:\n    b()\n", 1),
+        (1, 4)
+    );
+    assert_eq!(block("a.py", "with a:\n    b()\nelse_ = 1\n", 1), (1, 2));
+}
+
+#[test]
+fn inner_documentation_and_attributes_do_not_belong_to_the_next_item() {
+    refused("a.rs", "//! The crate.\nfn main() {\n}\n", 1);
+    refused("a.rs", "#![forbid(unsafe_code)]\nfn main() {\n}\n", 1);
+    refused("a.js", "/** License. */\n\nfunction main() {\n}\n", 1);
+    assert_eq!(
+        block("a.rs", "#[a(\"]\")]\n/// Doc.\nfn f() {\n}\n", 1),
+        (1, 4)
+    );
+    assert_eq!(block("a.ts", "@A({ b: ')' })\nclass C {\n}\n", 1), (1, 3));
+}
+
+#[test]
+fn yaml_comments_in_a_block_belong_to_it() {
+    let yaml = "run: |\n  make\n  # done\n# Next.\nname: x\n";
+    assert_eq!(block("a.yml", yaml, 1), (1, 3));
+}
+
+#[test]
+fn markdown_sections_end_at_every_kind_of_heading() {
+    assert_eq!(block("a.md", "# A\n```x``` text\n# B\nb\n", 1), (1, 2));
+    assert_eq!(block("a.md", "# A\n\n    # code\n\nend\n# B\n", 1), (1, 5));
+    assert_eq!(block("a.md", "# A\ntext\n\nTitle\n=====\nb\n", 1), (1, 2));
+    assert_eq!(block("a.md", "# A\ntext\n\nPart\n---\nb\n", 1), (1, 6));
+    assert_eq!(block("a.md", "## A\ntext\n\n---\nb\n", 1), (1, 5));
+}
+
+#[test]
+fn a_long_file_does_not_make_the_hint_slow() {
+    let text = format!("{}}}\n", "a {\n".repeat(200_000));
+    assert!(refused("a.txt", &text, 200_001).contains("closing delimiter"));
+}

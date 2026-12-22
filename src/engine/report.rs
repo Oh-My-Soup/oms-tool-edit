@@ -1,9 +1,121 @@
-//! The summary of a committed patch for the model.
+//! What a committed patch did, for the model and for the snapshot store.
 
-use super::{FileOutcome, push_fmt};
-use crate::hash::format_hashline_header;
+use std::collections::BTreeSet;
 
-pub(super) fn render_patch_summary(outcomes: &[FileOutcome]) -> String {
+use super::staging::StagedFile;
+use crate::{
+    diff::{format_updated_hunks, unified_diff},
+    hash::format_hashline_header,
+    listing::{MAX_LISTED_BYTES, clip_lines},
+    store::EditStore,
+    text::push_fmt,
+    types::BlockResolution,
+};
+
+/// Bytes of diffs in one summary (64 KiB). Deleting a large file takes one short line, and its
+/// diff would have all of the file.
+const MAX_DIFF_BYTES: usize = 64 * 1024;
+
+/// Summary of one file modified/created/moved/removed by a committed patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileOutcome {
+    pub(crate) path: String,
+    pub(crate) moved_from: Option<String>,
+    pub(crate) removed: bool,
+    pub(crate) created: bool,
+    pub(crate) old_tag: Option<String>,
+    pub(crate) new_tag: Option<String>,
+    diff: String,
+    updated_hunks: String,
+    block_resolutions: Vec<BlockResolution>,
+}
+
+/// Complete outcome of a committed multi-file hashline patch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchOutcome {
+    pub(crate) files: Vec<FileOutcome>,
+    pub rendered_summary: String,
+}
+
+/// Describe the committed `files` and record their new versions in `store`.
+pub(super) fn publish_files(files: Vec<StagedFile>, store: &EditStore) -> PatchOutcome {
+    // Two files can swap their paths, so the old paths go before the new versions come.
+    for file in &files {
+        if file.target.is_none() || file.is_move() {
+            store.remove_path(file.path.as_str());
+        }
+    }
+
+    let mut diff_budget = MAX_DIFF_BYTES;
+    let mut line_budget = MAX_LISTED_BYTES;
+    let outcomes: Vec<FileOutcome> = files
+        .into_iter()
+        .map(|file| {
+            let diff = clip_lines(describe_change(&file), &mut diff_budget);
+            let moved = file.is_move();
+            let from = file.path.as_str().to_owned();
+            let old_tag = file.original.map(|original| original.tag);
+            let Some(target) = file.target else {
+                return FileOutcome {
+                    path: from,
+                    moved_from: None,
+                    removed: true,
+                    created: false,
+                    old_tag,
+                    new_tag: None,
+                    diff,
+                    updated_hunks: String::new(),
+                    block_resolutions: Vec::new(),
+                };
+            };
+
+            let path = target.path.as_str().to_owned();
+            let (updated_hunks, shown) = format_updated_hunks(
+                &path,
+                &target.tag,
+                &target.lf_text,
+                &target.changed_spans,
+                &mut line_budget,
+            );
+            let seen = target
+                .seen
+                .map(|seen| -> BTreeSet<u32> { seen.into_iter().chain(shown).collect() });
+            store.record_snapshot(&path, &target.lf_text, seen);
+            store.clear_noop(&path);
+            FileOutcome {
+                path,
+                moved_from: moved.then_some(from),
+                removed: false,
+                created: old_tag.is_none(),
+                old_tag,
+                new_tag: Some(target.tag),
+                diff,
+                updated_hunks,
+                block_resolutions: file.block_resolutions,
+            }
+        })
+        .collect();
+
+    PatchOutcome {
+        rendered_summary: render_patch_summary(&outcomes),
+        files: outcomes,
+    }
+}
+
+fn describe_change(file: &StagedFile) -> String {
+    let from = file.path.as_str();
+    let Some(target) = &file.target else {
+        return format!("deleted {from}\n");
+    };
+    let to = target.path.as_str();
+    match &file.original {
+        None => unified_diff("/dev/null", to, "", &target.lf_text),
+        Some(_) if !file.content_changes() => format!("rename from {from}\nrename to {to}\n"),
+        Some(original) => unified_diff(from, to, &original.lf_text, &target.lf_text),
+    }
+}
+
+fn render_patch_summary(outcomes: &[FileOutcome]) -> String {
     let mut out = String::new();
     for (idx, file) in outcomes.iter().enumerate() {
         if idx > 0 {
@@ -53,9 +165,6 @@ pub(super) fn render_patch_summary(outcomes: &[FileOutcome]) -> String {
                     ),
                 );
             }
-        }
-        for warn in &file.warnings {
-            push_fmt(&mut out, format_args!("  warning: {warn}\n"));
         }
         if !file.diff.is_empty() {
             out.push_str(&file.diff);

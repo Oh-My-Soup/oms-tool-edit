@@ -8,12 +8,15 @@ use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
 };
 use oms_sdk::{
-    HostCapProxy, HostFsReadRequest, HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest,
-    SdkError,
+    CancelSignal, HostCapProxy, HostFsReadRequest, HostFsRemoveRequest, HostFsRenameRequest,
+    HostFsWriteRequest, SdkError,
 };
 
-use super::{MAX_EDIT_FILE_BYTES, PatchExecError};
+use super::PatchExecError;
 use crate::error::{EditError, Rejection};
+
+/// Maximum single file size read or written by the hashline edit engine (4 MiB).
+pub const MAX_EDIT_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Per-chunk read size used when streaming files from `HostCapProxy::fs_read`.
 const READ_CHUNK_BYTES: u32 = 512 * 1024;
@@ -51,23 +54,23 @@ pub trait FileBackend: Send + Sync {
 
 /// Production [`FileBackend`] routing 100% of reads, writes, renames, and deletes through
 /// [`HostCapProxy`] with live fencing epochs (`lease_epoch`, `policy_epoch`, `capability_epoch`).
-pub struct BrokerFileBackend {
+pub(crate) struct BrokerFileBackend {
     host_caps: Arc<dyn HostCapProxy>,
     root_handle: ResourceHandleId,
     lease_epoch: LeaseEpoch,
     policy_epoch: PolicyEpoch,
     capability_epoch: CapabilityEpoch,
-    max_file_bytes: usize,
+    cancel: CancelSignal,
 }
 
 impl BrokerFileBackend {
-    #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         host_caps: Arc<dyn HostCapProxy>,
         root_handle: ResourceHandleId,
         lease_epoch: LeaseEpoch,
         policy_epoch: PolicyEpoch,
         capability_epoch: CapabilityEpoch,
+        cancel: CancelSignal,
     ) -> Self {
         Self {
             host_caps,
@@ -75,7 +78,7 @@ impl BrokerFileBackend {
             lease_epoch,
             policy_epoch,
             capability_epoch,
-            max_file_bytes: MAX_EDIT_FILE_BYTES,
+            cancel,
         }
     }
 
@@ -97,10 +100,17 @@ impl BrokerFileBackend {
 #[async_trait]
 impl FileBackend for BrokerFileBackend {
     async fn read_file(&self, path: &RelativeResourcePath) -> Result<Vec<u8>, BackendError> {
+        // Every file is read right before it is changed, so this also stops a patch between two
+        // files. The rollback only writes, so it still runs.
+        if self.cancel.is_cancelled() {
+            return Err(BackendError::Security(SdkError::Cancelled(
+                "edit cancelled; the patch was not applied".into(),
+            )));
+        }
         let mut out = Vec::new();
         let mut offset = 0u64;
         loop {
-            let remaining = self.max_file_bytes.saturating_sub(out.len());
+            let remaining = MAX_EDIT_FILE_BYTES.saturating_sub(out.len());
             let chunk_cap =
                 u32::try_from(remaining.saturating_add(1).min(READ_CHUNK_BYTES as usize))
                     .unwrap_or(READ_CHUNK_BYTES);
@@ -118,21 +128,21 @@ impl FileBackend for BrokerFileBackend {
                 .await
                 .map_err(Self::map_sdk_err)?;
 
-            if resp.total_size > self.max_file_bytes as u64 {
+            if resp.total_size > MAX_EDIT_FILE_BYTES as u64 {
                 return Err(BackendError::Io(format!(
                     "File `{}` ({} bytes) exceeds maximum editable size ({} bytes).",
                     path.as_str(),
                     resp.total_size,
-                    self.max_file_bytes
+                    MAX_EDIT_FILE_BYTES
                 )));
             }
 
             let n = resp.content.len();
-            if out.len().saturating_add(n) > self.max_file_bytes {
+            if out.len().saturating_add(n) > MAX_EDIT_FILE_BYTES {
                 return Err(BackendError::Io(format!(
                     "File `{}` exceeds maximum editable size ({} bytes).",
                     path.as_str(),
-                    self.max_file_bytes
+                    MAX_EDIT_FILE_BYTES
                 )));
             }
             out.extend_from_slice(&resp.content);

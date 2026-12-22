@@ -6,20 +6,20 @@ use crate::{
     types::Anchor,
 };
 
-pub const BEGIN_PATCH_MARKER: &str = "*** Begin Patch";
-pub const END_PATCH_MARKER: &str = "*** End Patch";
-pub const ABORT_MARKER: &str = "*** Abort";
+const BEGIN_PATCH_MARKER: &str = "*** Begin Patch";
+const END_PATCH_MARKER: &str = "*** End Patch";
+const ABORT_MARKER: &str = "*** Abort";
 
 /// Inclusive 1-indexed line range parsed from `N.=M`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParsedRange {
+pub(crate) struct ParsedRange {
     pub start: Anchor,
     pub end: Anchor,
 }
 
 /// Parsed locator + optional `@register` from a single hunk operation header.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BlockTarget {
+pub(crate) enum BlockTarget {
     Replace {
         range: ParsedRange,
         register: Option<String>,
@@ -60,39 +60,9 @@ pub enum BlockTarget {
     },
 }
 
-impl BlockTarget {
-    #[must_use]
-    pub fn register(&self) -> Option<&str> {
-        match self {
-            Self::Replace { register, .. }
-            | Self::Block { register, .. }
-            | Self::InsertBefore { register, .. }
-            | Self::InsertAfter { register, .. }
-            | Self::InsertAfterBlock { register, .. }
-            | Self::Cut { register, .. }
-            | Self::CutBlock { register, .. }
-            | Self::Bof { register }
-            | Self::Eof { register } => register.as_deref(),
-            Self::Rem | Self::Move { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_gap(&self) -> bool {
-        matches!(
-            self,
-            Self::InsertBefore { .. }
-                | Self::InsertAfter { .. }
-                | Self::InsertAfterBlock { .. }
-                | Self::Bof { .. }
-                | Self::Eof { .. }
-        )
-    }
-}
-
 /// One classified input line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Token {
+pub(crate) enum Token {
     Blank {
         line_num: u32,
     },
@@ -126,8 +96,7 @@ pub enum Token {
 }
 
 impl Token {
-    #[must_use]
-    pub const fn line_num(&self) -> u32 {
+    pub(crate) const fn line_num(&self) -> u32 {
         match self {
             Self::Blank { line_num }
             | Self::EnvelopeBegin { line_num }
@@ -142,7 +111,7 @@ impl Token {
 }
 
 /// Tokenize an entire hashline patch string into classified line tokens.
-pub fn tokenize_all(text: &str) -> Result<Vec<Token>, EditError> {
+pub(crate) fn tokenize_all(text: &str) -> Result<Vec<Token>, EditError> {
     let mut tokens = Vec::new();
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -153,7 +122,7 @@ pub fn tokenize_all(text: &str) -> Result<Vec<Token>, EditError> {
 }
 
 /// Classify a single line (without trailing `\r` or `\n`).
-pub fn classify_line(line: &str, line_num: u32) -> Result<Token, EditError> {
+fn classify_line(line: &str, line_num: u32) -> Result<Token, EditError> {
     // 1. Payload rows start directly with `+` at column 0 (verbatim text after `+`).
     if let Some(rest) = line.strip_prefix('+') {
         return Ok(Token::PayloadLiteral {
@@ -200,7 +169,7 @@ pub fn classify_line(line: &str, line_num: u32) -> Result<Token, EditError> {
 
 /// Parse `[PATH#TAG]` (or `["PATH WITH SPACES"#TAG]` or `[PATH]`).
 /// Returns `Ok(None)` if `trimmed` is not bracket-delimited like a section header.
-pub fn try_parse_section_header(trimmed: &str, line_num: u32) -> Result<Option<Token>, EditError> {
+fn try_parse_section_header(trimmed: &str, line_num: u32) -> Result<Option<Token>, EditError> {
     let Some(raw_inner) = trimmed
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -524,9 +493,9 @@ fn parse_positive_line(raw: &str, line_num: u32, full_locator: &str) -> Result<u
             "Line {line_num}: expected 1-indexed line number in locator `{full_locator}`."
         )));
     }
-    let val: u32 = raw.parse().map_err(|_| {
+    let val: u32 = raw.parse().map_err(|error| {
         EditError::parse(format!(
-            "Line {line_num}: line number `{raw}` overflows u32 in locator `{full_locator}`."
+            "Line {line_num}: line number `{raw}` is not usable in locator `{full_locator}`: {error}."
         ))
     })?;
     if val == 0 {
