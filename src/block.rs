@@ -10,12 +10,15 @@
 //!   indentation-neutral comment lines, and multi-line parenthesized signature tracking.
 //! - Markdown ATX heading sections and fenced code blocks.
 
-use crate::error::{EditError, Rejection};
-use crate::hash::split_addressable_file_lines;
-use crate::types::{
-    Anchor, BlockMode, BlockOpKind, BlockResolution, BlockSpan, Cursor, Edit, PasteTarget,
-};
 use std::path::Path;
+
+use crate::{
+    error::{EditError, Rejection},
+    hash::split_addressable_file_lines,
+    types::{
+        Anchor, BlockMode, BlockOpKind, BlockResolution, BlockSpan, Cursor, Edit, PasteTarget,
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LangFamily {
@@ -26,10 +29,14 @@ enum LangFamily {
     BraceGeneric,
 }
 
+fn idx_to_line_no(idx: usize) -> u32 {
+    u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX)
+}
+
 fn detect_lang(path: &str) -> LangFamily {
     let ext = Path::new(path)
         .extension()
-        .and_then(|e| e.to_str())
+        .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("md" | "markdown" | "mdx") => LangFamily::Markdown,
@@ -41,18 +48,27 @@ fn detect_lang(path: &str) -> LangFamily {
 }
 
 /// Resolve a multi-line structural block starting at 1-indexed `anchor_line`.
-pub fn resolve_block_at(path: &str, lf_text: &str, anchor_line: u32) -> Result<BlockSpan, EditError> {
+pub fn resolve_block_at(
+    path: &str,
+    lf_text: &str,
+    anchor_line: u32,
+) -> Result<BlockSpan, EditError> {
     let lines = split_addressable_file_lines(lf_text);
     let total = lines.len();
-    if anchor_line == 0 || (anchor_line as usize) > total {
+    let Some(idx) = anchor_line.checked_sub(1).map(|zero| zero as usize) else {
         return Err(EditError::rejected(
             Rejection::OutOfRange,
             format!("Line {anchor_line} does not exist (file has {total} lines)."),
         ));
-    }
+    };
+    let Some(&anchor_text) = lines.get(idx) else {
+        return Err(EditError::rejected(
+            Rejection::OutOfRange,
+            format!("Line {anchor_line} does not exist (file has {total} lines)."),
+        ));
+    };
 
-    let idx = (anchor_line - 1) as usize;
-    let trimmed = lines[idx].trim();
+    let trimmed = anchor_text.trim();
     if trimmed.is_empty() {
         return Err(EditError::rejected(
             Rejection::UnresolvedBlock,
@@ -88,7 +104,12 @@ pub fn resolve_block_at(path: &str, lf_text: &str, anchor_line: u32) -> Result<B
             format!(
                 "Line {} is a single-line construct (`{}`); `*` requires a multi-line block. Use `PUT {0}.={0}:` or `CUT {0}.={0}` instead.",
                 span.start,
-                lines[(span.start - 1) as usize].trim()
+                span.start
+                    .checked_sub(1)
+                    .and_then(|zero| lines.get(zero as usize))
+                    .copied()
+                    .unwrap_or("")
+                    .trim()
             ),
         )),
         Err(reason) => {
@@ -243,7 +264,7 @@ fn is_structural_closer_line(trimmed: &str) -> bool {
     !stripped.is_empty()
         && stripped
             .bytes()
-            .all(|b| matches!(b, b'}' | b']' | b')'))
+            .all(|byte| matches!(byte, b'}' | b']' | b')'))
 }
 
 fn find_enclosing_hint(path: &str, lines: &[&str], anchor_line: u32) -> String {
@@ -251,7 +272,11 @@ fn find_enclosing_hint(path: &str, lines: &[&str], anchor_line: u32) -> String {
     let mut best: Option<BlockSpan> = None;
     for candidate in 1..anchor_line {
         let idx = (candidate - 1) as usize;
-        if lines[idx].trim().is_empty() || is_structural_closer_line(lines[idx].trim()) {
+        let Some(&cand_line) = lines.get(idx) else {
+            continue;
+        };
+        let cand_trimmed = cand_line.trim();
+        if cand_trimmed.is_empty() || is_structural_closer_line(cand_trimmed) {
             continue;
         }
         let span = match lang {
@@ -289,11 +314,11 @@ fn find_enclosing_hint(path: &str, lines: &[&str], anchor_line: u32) -> String {
 
 fn markdown_heading_level(line: &str) -> Option<usize> {
     let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    let hashes = trimmed.bytes().take_while(|&byte| byte == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
     }
-    let rest = &trimmed[hashes..];
+    let rest = trimmed.get(hashes..).unwrap_or("");
     if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
         Some(hashes)
     } else {
@@ -307,18 +332,32 @@ fn markdown_fence_marker(line: &str) -> Option<(u8, usize)> {
     if first != b'`' && first != b'~' {
         return None;
     }
-    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    let count = trimmed.bytes().take_while(|&byte| byte == first).count();
     (count >= 3).then_some((first, count))
 }
 
+fn is_closing_fence(line: &str, fence_ch: u8, min_len: usize) -> bool {
+    let Some((marker_ch, count)) = markdown_fence_marker(line) else {
+        return false;
+    };
+    marker_ch == fence_ch
+        && count >= min_len
+        && line
+            .trim()
+            .get(count..)
+            .is_some_and(|tail| tail.trim().is_empty())
+}
+
 fn resolve_markdown_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan, String> {
+    let &start_line = lines
+        .get(start_idx)
+        .ok_or_else(|| "line out of range".to_owned())?;
+
     let mut active_fence: Option<(u8, usize)> = None;
     for line in lines.iter().take(start_idx) {
         if let Some((ch, min_len)) = active_fence {
-            if let Some((c, n)) = markdown_fence_marker(line) {
-                if c == ch && n >= min_len && line.trim()[n..].trim().is_empty() {
-                    active_fence = None;
-                }
+            if is_closing_fence(line, ch, min_len) {
+                active_fence = None;
             }
         } else if let Some(fence) = markdown_fence_marker(line) {
             active_fence = Some(fence);
@@ -329,55 +368,55 @@ fn resolve_markdown_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan,
         return Err("line is inside a fenced code block".to_owned());
     }
 
-    if let Some((ch, min_len)) = markdown_fence_marker(lines[start_idx]) {
-        for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
-            if let Some((c, n)) = markdown_fence_marker(line) {
-                if c == ch && n >= min_len && line.trim()[n..].trim().is_empty() {
-                    return Ok(BlockSpan {
-                        start: (start_idx + 1) as u32,
-                        end: (i + 1) as u32,
-                        kind: "fenced_code_block",
-                    });
-                }
+    if let Some((ch, min_len)) = markdown_fence_marker(start_line) {
+        for (row_idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+            if is_closing_fence(line, ch, min_len) {
+                return Ok(BlockSpan {
+                    start: idx_to_line_no(start_idx),
+                    end: idx_to_line_no(row_idx),
+                    kind: "fenced_code_block",
+                });
             }
         }
         return Err("unterminated fenced code block".to_owned());
     }
 
-    let Some(level) = markdown_heading_level(lines[start_idx]) else {
+    let Some(level) = markdown_heading_level(start_line) else {
         return Err("expected a Markdown heading (`# ...`) or fenced code block opener".to_owned());
     };
 
     let mut fence: Option<(u8, usize)> = None;
     let mut end_idx = lines.len().saturating_sub(1);
-    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
+    for (row_idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
         if let Some((ch, min_len)) = fence {
-            if let Some((c, n)) = markdown_fence_marker(line) {
-                if c == ch && n >= min_len && line.trim()[n..].trim().is_empty() {
-                    fence = None;
-                }
+            if is_closing_fence(line, ch, min_len) {
+                fence = None;
             }
             continue;
         }
-        if let Some(f) = markdown_fence_marker(line) {
-            fence = Some(f);
+        if let Some(marker) = markdown_fence_marker(line) {
+            fence = Some(marker);
             continue;
         }
         if let Some(next_level) = markdown_heading_level(line) {
             if next_level <= level {
-                end_idx = i.saturating_sub(1);
+                end_idx = row_idx.saturating_sub(1);
                 break;
             }
         }
     }
 
-    while end_idx > start_idx && lines[end_idx].trim().is_empty() {
+    while end_idx > start_idx
+        && lines
+            .get(end_idx)
+            .is_some_and(|line| line.trim().is_empty())
+    {
         end_idx -= 1;
     }
 
     Ok(BlockSpan {
-        start: (start_idx + 1) as u32,
-        end: (end_idx + 1) as u32,
+        start: idx_to_line_no(start_idx),
+        end: idx_to_line_no(end_idx),
         kind: "markdown_section",
     })
 }
@@ -388,8 +427,8 @@ fn resolve_markdown_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan,
 
 fn leading_indent(line: &str) -> usize {
     let mut cols = 0usize;
-    for b in line.bytes() {
-        match b {
+    for byte in line.bytes() {
+        match byte {
             b' ' => cols += 1,
             b'\t' => cols += 4,
             _ => break,
@@ -399,18 +438,21 @@ fn leading_indent(line: &str) -> usize {
 }
 
 fn resolve_python_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan, String> {
-    let base_indent = leading_indent(lines[start_idx]);
+    let &start_line = lines
+        .get(start_idx)
+        .ok_or_else(|| "line out of range".to_owned())?;
+    let base_indent = leading_indent(start_line);
     let mut header_idx = start_idx;
 
-    while header_idx < lines.len() && lines[header_idx].trim_start().starts_with('@') {
-        if leading_indent(lines[header_idx]) != base_indent {
+    while let Some(&hline) = lines.get(header_idx) {
+        if !hline.trim_start().starts_with('@') || leading_indent(hline) != base_indent {
             break;
         }
         header_idx = advance_past_python_delimiters(lines, header_idx);
         header_idx += 1;
-        while header_idx < lines.len() {
-            let t = lines[header_idx].trim();
-            if t.is_empty() || t.starts_with('#') {
+        while let Some(&next_line) = lines.get(header_idx) {
+            let trimmed = next_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
                 header_idx += 1;
             } else {
                 break;
@@ -423,27 +465,30 @@ fn resolve_python_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan, S
     }
 
     let sig_end = advance_past_python_delimiters(lines, header_idx);
-    let header_code = strip_python_comment(lines[sig_end]).trim_end();
+    let &sig_line = lines
+        .get(sig_end)
+        .ok_or_else(|| "decorator has no following declaration".to_owned())?;
+    let header_code = strip_python_comment(sig_line).trim_end();
     if !header_code.ends_with(':') {
         return Err("statement does not open an indented suite (`:`)".to_owned());
     }
 
     let mut end_idx = sig_end;
     let mut saw_body = false;
-    let mut i = sig_end + 1;
-    while i < lines.len() {
-        let trimmed = lines[i].trim();
+    let mut row_idx = sig_end + 1;
+    while let Some(&body_line) = lines.get(row_idx) {
+        let trimmed = body_line.trim();
         // Blank lines AND comment-only lines are indentation-neutral in Python!
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
+            row_idx += 1;
             continue;
         }
-        let indent = leading_indent(lines[i]);
+        let indent = leading_indent(body_line);
         if indent > base_indent {
             saw_body = true;
-            let next_i = advance_past_python_delimiters(lines, i);
+            let next_i = advance_past_python_delimiters(lines, row_idx);
             end_idx = next_i;
-            i = next_i + 1;
+            row_idx = next_i + 1;
         } else {
             break;
         }
@@ -454,8 +499,8 @@ fn resolve_python_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan, S
     }
 
     Ok(BlockSpan {
-        start: (start_idx + 1) as u32,
-        end: (end_idx + 1) as u32,
+        start: idx_to_line_no(start_idx),
+        end: idx_to_line_no(end_idx),
         kind: "indented_block",
     })
 }
@@ -466,52 +511,52 @@ fn advance_past_python_delimiters(lines: &[&str], start_idx: usize) -> usize {
 
     for (idx, line) in lines.iter().enumerate().skip(start_idx) {
         let bytes = line.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
+        let mut pos = 0usize;
+        while let Some(&byte) = bytes.get(pos) {
             if let Some(tq) = triple_quote {
-                if bytes[i] == b'\\' {
-                    i += 2;
+                if byte == b'\\' {
+                    pos += 2;
                     continue;
                 }
-                if i + 3 <= bytes.len() && bytes[i..i + 3] == tq {
+                if bytes.get(pos..pos + 3) == Some(&tq[..]) {
                     triple_quote = None;
-                    i += 3;
+                    pos += 3;
                     continue;
                 }
-                i += 1;
+                pos += 1;
                 continue;
             }
 
-            match bytes[i] {
+            match byte {
                 b'#' => break,
                 b'"' | b'\'' => {
-                    let q = bytes[i];
-                    if i + 3 <= bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
-                        triple_quote = Some([q, q, q]);
-                        i += 3;
+                    let quote = byte;
+                    if bytes.get(pos + 1) == Some(&quote) && bytes.get(pos + 2) == Some(&quote) {
+                        triple_quote = Some([quote, quote, quote]);
+                        pos += 3;
                     } else {
-                        i += 1;
-                        while i < bytes.len() {
-                            if bytes[i] == b'\\' {
-                                i += 2;
-                            } else if bytes[i] == q {
-                                i += 1;
+                        pos += 1;
+                        while let Some(&inner) = bytes.get(pos) {
+                            if inner == b'\\' {
+                                pos += 2;
+                            } else if inner == quote {
+                                pos += 1;
                                 break;
                             } else {
-                                i += 1;
+                                pos += 1;
                             }
                         }
                     }
                 }
                 b'(' | b'[' | b'{' => {
                     depth += 1;
-                    i += 1;
+                    pos += 1;
                 }
                 b')' | b']' | b'}' => {
                     depth = (depth - 1).max(0);
-                    i += 1;
+                    pos += 1;
                 }
-                _ => i += 1,
+                _ => pos += 1,
             }
         }
         if depth == 0 && triple_quote.is_none() {
@@ -523,48 +568,51 @@ fn advance_past_python_delimiters(lines: &[&str], start_idx: usize) -> usize {
 
 fn strip_python_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
+    let mut pos = 0usize;
     let mut in_quote: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(q) = in_quote {
-            if bytes[i] == b'\\' {
-                i += 2;
+    while let Some(&byte) = bytes.get(pos) {
+        if let Some(quote) = in_quote {
+            if byte == b'\\' {
+                pos += 2;
                 continue;
             }
-            if bytes[i] == q {
+            if byte == quote {
                 in_quote = None;
             }
-            i += 1;
+            pos += 1;
             continue;
         }
-        match bytes[i] {
+        match byte {
             b'"' | b'\'' => {
-                in_quote = Some(bytes[i]);
-                i += 1;
+                in_quote = Some(byte);
+                pos += 1;
             }
-            b'#' => return &line[..i],
-            _ => i += 1,
+            b'#' => return line.get(..pos).unwrap_or(line),
+            _ => pos += 1,
         }
     }
     line
 }
 
 fn resolve_yaml_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan, String> {
-    let base_indent = leading_indent(lines[start_idx]);
-    let trimmed = lines[start_idx].trim();
+    let &start_line = lines
+        .get(start_idx)
+        .ok_or_else(|| "line out of range".to_owned())?;
+    let base_indent = leading_indent(start_line);
+    let trimmed = start_line.trim();
     if trimmed.starts_with('#') {
         return Err("comment line does not open a YAML block".to_owned());
     }
     let mut end_idx = start_idx;
     let mut saw_child = false;
-    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+    for (row_idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let row_trimmed = line.trim();
+        if row_trimmed.is_empty() || row_trimmed.starts_with('#') {
             continue;
         }
         if leading_indent(line) > base_indent {
             saw_child = true;
-            end_idx = i;
+            end_idx = row_idx;
         } else {
             break;
         }
@@ -573,8 +621,8 @@ fn resolve_yaml_block(lines: &[&str], start_idx: usize) -> Result<BlockSpan, Str
         return Err("YAML entry has no indented child lines".to_owned());
     }
     Ok(BlockSpan {
-        start: (start_idx + 1) as u32,
-        end: (end_idx + 1) as u32,
+        start: idx_to_line_no(start_idx),
+        end: idx_to_line_no(end_idx),
         kind: "yaml_block",
     })
 }
@@ -607,12 +655,11 @@ fn skip_leading_annotations(
     let mut col = 0usize;
 
     loop {
-        if line_idx >= lines.len() {
+        let Some(&line) = lines.get(line_idx) else {
             return Err("leading attribute/comment has no following block".to_owned());
-        }
-        let line = lines[line_idx];
+        };
         let bytes = line.as_bytes();
-        while col < bytes.len() && bytes[col].is_ascii_whitespace() {
+        while bytes.get(col).is_some_and(u8::is_ascii_whitespace) {
             col += 1;
         }
         if col >= bytes.len() {
@@ -620,7 +667,7 @@ fn skip_leading_annotations(
             col = 0;
             continue;
         }
-        let rest = &line[col..];
+        let rest = line.get(col..).unwrap_or("");
 
         // Line doc-comment (`///` or `//!`) consumes rest of line.
         if rest.starts_with("///") || (is_rust && rest.starts_with("//!")) {
@@ -634,12 +681,15 @@ fn skip_leading_annotations(
             let mut cdepth = 1usize;
             col += 2;
             'doc: loop {
-                let b = lines[line_idx].as_bytes();
-                while col < b.len() {
-                    if is_rust && col + 1 < b.len() && b[col] == b'/' && b[col + 1] == b'*' {
+                let Some(&doc_line) = lines.get(line_idx) else {
+                    return Err("unterminated doc comment".to_owned());
+                };
+                let doc_bytes = doc_line.as_bytes();
+                while let Some(&cur) = doc_bytes.get(col) {
+                    if is_rust && cur == b'/' && doc_bytes.get(col + 1) == Some(&b'*') {
                         cdepth += 1;
                         col += 2;
-                    } else if col + 1 < b.len() && b[col] == b'*' && b[col + 1] == b'/' {
+                    } else if cur == b'*' && doc_bytes.get(col + 1) == Some(&b'/') {
                         cdepth -= 1;
                         col += 2;
                         if cdepth == 0 {
@@ -651,34 +701,38 @@ fn skip_leading_annotations(
                 }
                 line_idx += 1;
                 col = 0;
-                if line_idx >= lines.len() {
-                    return Err("unterminated doc comment".to_owned());
-                }
             }
             continue;
         }
 
         // Rust attribute `#[...]` / `#![...]` consumes strictly through its matching `]`.
         if is_rust && (rest.starts_with("#[") || rest.starts_with("#![")) {
-            let bracket_start = if rest.starts_with("#![") { col + 2 } else { col + 1 };
+            let bracket_start = if rest.starts_with("#![") {
+                col + 2
+            } else {
+                col + 1
+            };
             let mut bdepth = 1i32;
             col = bracket_start + 1;
             let mut in_str = false;
             'attr: loop {
-                let b = lines[line_idx].as_bytes();
-                while col < b.len() {
+                let Some(&attr_line) = lines.get(line_idx) else {
+                    return Err("unterminated Rust attribute".to_owned());
+                };
+                let attr_bytes = attr_line.as_bytes();
+                while let Some(&cur) = attr_bytes.get(col) {
                     if in_str {
-                        if b[col] == b'\\' {
+                        if cur == b'\\' {
                             col += 2;
                             continue;
                         }
-                        if b[col] == b'"' {
+                        if cur == b'"' {
                             in_str = false;
                         }
                         col += 1;
                         continue;
                     }
-                    match b[col] {
+                    match cur {
                         b'"' => {
                             in_str = true;
                             col += 1;
@@ -699,9 +753,6 @@ fn skip_leading_annotations(
                 }
                 line_idx += 1;
                 col = 0;
-                if line_idx >= lines.len() {
-                    return Err("unterminated Rust attribute".to_owned());
-                }
             }
             continue;
         }
@@ -709,33 +760,36 @@ fn skip_leading_annotations(
         // JS/TS/Java/Kotlin `@Decorator` or `@Decorator(...)`
         if !is_rust && rest.starts_with('@') {
             col += 1;
-            let b = lines[line_idx].as_bytes();
-            while col < b.len()
-                && (b[col].is_ascii_alphanumeric() || b[col] == b'_' || b[col] == b'.')
+            while bytes
+                .get(col)
+                .is_some_and(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.')
             {
                 col += 1;
             }
-            if col < b.len() && b[col] == b'(' {
+            if bytes.get(col) == Some(&b'(') {
                 let mut pdepth = 1i32;
                 col += 1;
                 let mut in_str: Option<u8> = None;
                 'dec: loop {
-                    let lb = lines[line_idx].as_bytes();
-                    while col < lb.len() {
-                        if let Some(q) = in_str {
-                            if lb[col] == b'\\' {
+                    let Some(&arg_line) = lines.get(line_idx) else {
+                        return Err("unterminated decorator arguments".to_owned());
+                    };
+                    let arg_bytes = arg_line.as_bytes();
+                    while let Some(&cur) = arg_bytes.get(col) {
+                        if let Some(quote) = in_str {
+                            if cur == b'\\' {
                                 col += 2;
                                 continue;
                             }
-                            if lb[col] == q {
+                            if cur == quote {
                                 in_str = None;
                             }
                             col += 1;
                             continue;
                         }
-                        match lb[col] {
+                        match cur {
                             b'"' | b'\'' | b'`' => {
-                                in_str = Some(lb[col]);
+                                in_str = Some(cur);
                                 col += 1;
                             }
                             b'(' => {
@@ -754,9 +808,6 @@ fn skip_leading_annotations(
                     }
                     line_idx += 1;
                     col = 0;
-                    if line_idx >= lines.len() {
-                        return Err("unterminated decorator arguments".to_owned());
-                    }
                 }
             }
             continue;
@@ -768,9 +819,16 @@ fn skip_leading_annotations(
 
 /// Check if a continuation keyword (`else`, `catch`, `finally`) follows a closed `}` block,
 /// either later on the same closing line or at the start of the next non-blank line.
-fn find_continuation_clause(lines: &[&str], close_line: usize, after_col: usize) -> Option<(usize, usize)> {
+fn find_continuation_clause(
+    lines: &[&str],
+    close_line: usize,
+    after_col: usize,
+) -> Option<(usize, usize)> {
     // 1. Check remainder of the closing line first.
-    let tail = &lines[close_line][after_col..];
+    let tail = lines
+        .get(close_line)
+        .and_then(|line| line.get(after_col..))
+        .unwrap_or("");
     let trimmed_tail = tail.trim_start();
     if !trimmed_tail.is_empty() && !trimmed_tail.starts_with("//") {
         let offset = tail.len() - trimmed_tail.len();
@@ -782,14 +840,14 @@ fn find_continuation_clause(lines: &[&str], close_line: usize, after_col: usize)
 
     // 2. Peek next non-blank line (for Allman-style `}\nelse {` or `}\ncatch (e) {`).
     let mut next_idx = close_line + 1;
-    while next_idx < lines.len() {
-        let t = lines[next_idx].trim_start();
-        if t.is_empty() {
+    while let Some(&next_line) = lines.get(next_idx) {
+        let trimmed = next_line.trim_start();
+        if trimmed.is_empty() {
             next_idx += 1;
             continue;
         }
-        if starts_with_continuation_keyword(t) {
-            let offset = lines[next_idx].len() - t.len();
+        if starts_with_continuation_keyword(trimmed) {
+            let offset = next_line.len() - trimmed.len();
             return Some((next_idx, offset));
         }
         break;
@@ -797,11 +855,13 @@ fn find_continuation_clause(lines: &[&str], close_line: usize, after_col: usize)
     None
 }
 
-fn starts_with_continuation_keyword(s: &str) -> bool {
+fn starts_with_continuation_keyword(text: &str) -> bool {
     for kw in ["else", "catch", "finally"] {
-        if let Some(after) = s.strip_prefix(kw) {
-            if after.is_empty()
-                || !(after.as_bytes()[0].is_ascii_alphanumeric() || after.as_bytes()[0] == b'_')
+        if let Some(after) = text.strip_prefix(kw) {
+            if after
+                .as_bytes()
+                .first()
+                .is_none_or(|&byte| !(byte.is_ascii_alphanumeric() || byte == b'_'))
             {
                 return true;
             }
@@ -823,7 +883,8 @@ fn resolve_brace_block(
 
         // Only continue compound clauses (`else`, `catch`, `finally`) on `{ ... }` blocks!
         if kind == "brace_block" {
-            if let Some((cont_line, cont_col)) = find_continuation_clause(lines, end_line, after_col)
+            if let Some((cont_line, cont_col)) =
+                find_continuation_clause(lines, end_line, after_col)
             {
                 scan_line = cont_line;
                 scan_col = cont_col;
@@ -831,8 +892,8 @@ fn resolve_brace_block(
             }
         }
         return Ok(BlockSpan {
-            start: (start_idx + 1) as u32,
-            end: (end_line + 1) as u32,
+            start: idx_to_line_no(start_idx),
+            end: idx_to_line_no(end_line),
             kind,
         });
     }
@@ -862,78 +923,76 @@ fn scan_single_delimited_block(
             return Err("statement ended before opening a `{ ... }` block".to_owned());
         }
         let bytes = line.as_bytes();
-        let mut i = if line_idx == scan_idx { initial_col } else { 0 };
-        while i < bytes.len() {
+        let mut pos = if line_idx == scan_idx { initial_col } else { 0 };
+        while let Some(&byte) = bytes.get(pos) {
             match lex {
                 LexState::Normal => {
-                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    if byte == b'/' && bytes.get(pos + 1) == Some(&b'/') {
                         break;
                     }
-                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    if byte == b'/' && bytes.get(pos + 1) == Some(&b'*') {
                         lex = LexState::BlockComment { depth: 1 };
-                        i += 2;
+                        pos += 2;
                         continue;
                     }
                     if is_rust {
-                        if let Some((adv, hashes)) = try_start_rust_raw_string(bytes, i) {
+                        if let Some((adv, hashes)) = try_start_rust_raw_string(bytes, pos) {
                             lex = LexState::RustRawString { hashes };
-                            i += adv;
+                            pos += adv;
                             continue;
                         }
                     }
-                    if bytes[i] == b'"' {
+                    if byte == b'"' {
                         lex = LexState::DoubleQuote;
-                        i += 1;
+                        pos += 1;
                         continue;
                     }
-                    if !is_rust && bytes[i] == b'`' {
+                    if !is_rust && byte == b'`' {
                         lex = LexState::Backtick;
-                        i += 1;
+                        pos += 1;
                         continue;
                     }
-                    if bytes[i] == b'\'' {
+                    if byte == b'\'' {
                         if is_rust {
-                            if let Some(end_char) = try_skip_rust_char_literal(bytes, i) {
-                                i = end_char;
-                                continue;
+                            if let Some(end_char) = try_skip_rust_char_literal(bytes, pos) {
+                                pos = end_char;
+                            } else {
+                                pos += 1;
                             }
-                            i += 1;
-                            continue;
-                        } else {
-                            lex = LexState::SingleQuote;
-                            i += 1;
                             continue;
                         }
+                        lex = LexState::SingleQuote;
+                        pos += 1;
+                        continue;
                     }
 
-                    let b = bytes[i];
                     if open_delim.is_none() {
-                        if b == b'(' {
+                        if byte == b'(' {
                             paren_depth += 1;
-                        } else if b == b')' {
+                        } else if byte == b')' {
                             paren_depth = (paren_depth - 1).max(0);
-                        } else if b == b';' && paren_depth == 0 {
+                        } else if byte == b';' && paren_depth == 0 {
                             return Err(
                                 "statement terminates with `;` before opening a `{ ... }` block"
                                     .to_owned(),
                             );
-                        } else if (b == b'}' || b == b']') && paren_depth == 0 {
+                        } else if (byte == b'}' || byte == b']') && paren_depth == 0 {
                             return Err(
                                 "encountered closing delimiter before opening a `{ ... }` block"
                                     .to_owned(),
                             );
-                        } else if b == b'{' && paren_depth == 0 {
+                        } else if byte == b'{' && paren_depth == 0 {
                             // Ignore `{ ... }` object-type annotations inside `(...)` parameter lists!
                             open_delim = Some((b'{', b'}'));
                             depth = 1;
-                        } else if b == b'[' && paren_depth == 0 && line_idx == scan_idx {
+                        } else if byte == b'[' && paren_depth == 0 && line_idx == scan_idx {
                             open_delim = Some((b'[', b']'));
                             depth = 1;
                         }
                     } else if let Some((open_b, close_b)) = open_delim {
-                        if b == open_b {
+                        if byte == open_b {
                             depth += 1;
-                        } else if b == close_b {
+                        } else if byte == close_b {
                             depth -= 1;
                             if depth == 0 {
                                 let kind = if open_b == b'{' {
@@ -941,73 +1000,70 @@ fn scan_single_delimited_block(
                                 } else {
                                     "bracket_block"
                                 };
-                                return Ok((line_idx, i + 1, kind));
+                                return Ok((line_idx, pos + 1, kind));
                             }
                         }
                     }
-                    i += 1;
+                    pos += 1;
                 }
                 LexState::BlockComment { depth: cdepth } => {
-                    if is_rust && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    if is_rust && byte == b'/' && bytes.get(pos + 1) == Some(&b'*') {
                         lex = LexState::BlockComment { depth: cdepth + 1 };
-                        i += 2;
-                    } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        pos += 2;
+                    } else if byte == b'*' && bytes.get(pos + 1) == Some(&b'/') {
                         if cdepth <= 1 {
                             lex = LexState::Normal;
                         } else {
                             lex = LexState::BlockComment { depth: cdepth - 1 };
                         }
-                        i += 2;
+                        pos += 2;
                     } else {
-                        i += 1;
+                        pos += 1;
                     }
                 }
                 LexState::DoubleQuote => {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'"' {
+                    if byte == b'\\' {
+                        pos += 2;
+                    } else if byte == b'"' {
                         lex = LexState::Normal;
-                        i += 1;
+                        pos += 1;
                     } else {
-                        i += 1;
+                        pos += 1;
                     }
                 }
                 LexState::SingleQuote => {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'\'' {
+                    if byte == b'\\' {
+                        pos += 2;
+                    } else if byte == b'\'' {
                         lex = LexState::Normal;
-                        i += 1;
+                        pos += 1;
                     } else {
-                        i += 1;
+                        pos += 1;
                     }
                 }
                 LexState::Backtick => {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                    } else if bytes[i] == b'`' {
+                    if byte == b'\\' {
+                        pos += 2;
+                    } else if byte == b'`' {
                         lex = LexState::Normal;
-                        i += 1;
+                        pos += 1;
                     } else {
-                        i += 1;
+                        pos += 1;
                     }
                 }
                 LexState::RustRawString { hashes } => {
-                    if bytes[i] == b'"' {
+                    if byte == b'"' {
                         let mut matched = 0usize;
-                        while matched < hashes
-                            && i + 1 + matched < bytes.len()
-                            && bytes[i + 1 + matched] == b'#'
-                        {
+                        while matched < hashes && bytes.get(pos + 1 + matched) == Some(&b'#') {
                             matched += 1;
                         }
                         if matched == hashes {
                             lex = LexState::Normal;
-                            i += 1 + hashes;
+                            pos += 1 + hashes;
                             continue;
                         }
                     }
-                    i += 1;
+                    pos += 1;
                 }
             }
         }
@@ -1024,52 +1080,56 @@ fn scan_single_delimited_block(
     }
 }
 
-fn try_start_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
-    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+fn try_start_rust_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if start > 0
+        && bytes
+            .get(start - 1)
+            .is_some_and(|&prev| prev.is_ascii_alphanumeric() || prev == b'_')
+    {
         return None;
     }
-    let mut pos = i;
-    if bytes[pos] == b'b' || bytes[pos] == b'c' {
+    let mut pos = start;
+    if matches!(bytes.get(pos), Some(b'b' | b'c')) {
         pos += 1;
     }
-    if pos >= bytes.len() || bytes[pos] != b'r' {
+    if bytes.get(pos) != Some(&b'r') {
         return None;
     }
     pos += 1;
     let mut hashes = 0usize;
-    while pos < bytes.len() && bytes[pos] == b'#' {
+    while bytes.get(pos) == Some(&b'#') {
         hashes += 1;
         pos += 1;
     }
-    if pos < bytes.len() && bytes[pos] == b'"' {
-        Some((pos + 1 - i, hashes))
+    if bytes.get(pos) == Some(&b'"') {
+        Some((pos + 1 - start, hashes))
     } else {
         None
     }
 }
 
-fn try_skip_rust_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
-    if i + 2 >= bytes.len() || bytes[i] != b'\'' {
+fn try_skip_rust_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 2 >= bytes.len() || bytes.get(start) != Some(&b'\'') {
         return None;
     }
-    if bytes[i + 1] == b'\\' {
-        let mut p = i + 2;
-        if p >= bytes.len() {
+    if bytes.get(start + 1) == Some(&b'\\') {
+        let mut pos = start + 2;
+        if pos >= bytes.len() {
             return None;
         }
-        p += 1;
-        while p < bytes.len() && bytes[p] != b'\'' && (p - i) <= 12 {
-            p += 1;
+        pos += 1;
+        while bytes.get(pos).is_some_and(|&byte| byte != b'\'') && (pos - start) <= 12 {
+            pos += 1;
         }
-        if p < bytes.len() && bytes[p] == b'\'' {
-            return Some(p + 1);
+        if bytes.get(pos) == Some(&b'\'') {
+            return Some(pos + 1);
         }
         return None;
     }
-    let rest = std::str::from_utf8(&bytes[i + 1..]).ok()?;
+    let rest = std::str::from_utf8(bytes.get(start + 1..)?).ok()?;
     let ch = rest.chars().next()?;
-    let next_pos = i + 1 + ch.len_utf8();
-    if next_pos < bytes.len() && bytes[next_pos] == b'\'' {
+    let next_pos = start + 1 + ch.len_utf8();
+    if bytes.get(next_pos) == Some(&b'\'') {
         Some(next_pos + 1)
     } else {
         None

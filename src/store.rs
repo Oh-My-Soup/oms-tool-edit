@@ -1,9 +1,12 @@
 //! Session-scoped LRU snapshot store, seen-line provenance, transactional clipboard
 //! registers, and no-op loop guard.
 
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
 use crate::hash::file_hash;
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
 
 /// Retained path count before LRU eviction.
 pub const DEFAULT_MAX_PATHS: usize = 256;
@@ -77,11 +80,11 @@ struct PathHistory {
 
 impl PathHistory {
     fn total_bytes(&self) -> usize {
-        self.versions.iter().map(|s| s.text.len()).sum()
+        self.versions.iter().map(|snap| snap.text.len()).sum()
     }
 
     fn record_issued_tag(&mut self, tag: &str) {
-        if let Some(pos) = self.issued_tags.iter().position(|t| t == tag) {
+        if let Some(pos) = self.issued_tags.iter().position(|issued| issued == tag) {
             self.issued_tags.remove(pos);
         }
         self.issued_tags.push_back(tag.to_owned());
@@ -120,7 +123,7 @@ impl StoreInner {
     }
 
     fn touch_lru(&mut self, path: &str) {
-        if let Some(pos) = self.lru.iter().position(|p| p == path) {
+        if let Some(pos) = self.lru.iter().position(|entry| entry == path) {
             self.lru.remove(pos);
         }
         self.lru.push_back(path.to_owned());
@@ -131,7 +134,7 @@ impl StoreInner {
             let candidate = self
                 .lru
                 .iter()
-                .position(|p| p != protected)
+                .position(|entry| entry != protected)
                 .and_then(|pos| self.lru.remove(pos));
             let Some(victim) = candidate else {
                 break;
@@ -194,7 +197,7 @@ impl EditStore {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         if (lf_text.len() as u64) > MAX_SNAPSHOT_FILE_BYTES {
             let hist = guard.paths.entry(path.to_owned()).or_default();
@@ -211,8 +214,12 @@ impl EditStore {
             let hist = guard.paths.entry(path.to_owned()).or_default();
             hist.record_issued_tag(&hash);
 
-            if let Some(pos) = hist.versions.iter().position(|v| v.hash == hash) {
-                let mut existing = hist.versions.remove(pos).expect("index verified");
+            if let Some(mut existing) = hist
+                .versions
+                .iter()
+                .position(|ver| ver.hash == hash)
+                .and_then(|pos| hist.versions.remove(pos))
+            {
                 // Merge seen lines when additional windows of the same version are read.
                 match (existing.seen_lines.as_ref(), seen_lines) {
                     (Some(old_set), Some(new_set)) => {
@@ -254,13 +261,18 @@ impl EditStore {
 
     /// Record a read of `path` with full LF-normalized text and the set of 1-indexed lines
     /// that were displayed to the caller (`None` means all lines were displayed).
-    pub fn record_read(&self, path: &str, lf_text: &str, displayed_lines: Option<&[u32]>) -> String {
-        let seen = match displayed_lines {
-            Some(lines) => lines.iter().copied().collect(),
-            None => {
-                let count = crate::hash::split_addressable_file_lines(lf_text).len() as u32;
-                (1..=count).collect()
-            }
+    pub fn record_read(
+        &self,
+        path: &str,
+        lf_text: &str,
+        displayed_lines: Option<&[u32]>,
+    ) -> String {
+        let seen = if let Some(lines) = displayed_lines {
+            lines.iter().copied().collect()
+        } else {
+            let count = u32::try_from(crate::hash::split_addressable_file_lines(lf_text).len())
+                .unwrap_or(u32::MAX);
+            (1..=count).collect()
         };
         self.record_snapshot(path, lf_text, Some(seen))
     }
@@ -272,14 +284,14 @@ impl EditStore {
         let guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .paths
             .get(path)?
             .versions
             .iter()
             .rev()
-            .find(|v| v.hash == upper)
+            .find(|ver| ver.hash == upper)
             .cloned()
     }
 
@@ -290,11 +302,11 @@ impl EditStore {
         let guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .paths
             .get(path)
-            .is_some_and(|h| h.issued_tags.iter().any(|t| t == &upper))
+            .is_some_and(|hist| hist.issued_tags.iter().any(|issued| issued == &upper))
     }
 
     /// Return all paths in the store that have issued `tag` (for wrong-file tag diagnostics).
@@ -304,15 +316,15 @@ impl EditStore {
         let guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut matches: Vec<String> = guard
             .paths
             .iter()
-            .filter_map(|(path, hist)| {
-                (hist.issued_tags.iter().any(|t| t == &upper)
-                    || hist.versions.iter().any(|v| v.hash == upper))
-                .then(|| path.clone())
+            .filter(|(_, hist)| {
+                hist.issued_tags.iter().any(|issued| issued == &upper)
+                    || hist.versions.iter().any(|ver| ver.hash == upper)
             })
+            .map(|(path, _)| path.clone())
             .collect();
         matches.sort();
         matches
@@ -323,11 +335,11 @@ impl EditStore {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(hist) = guard.paths.remove(path) {
             guard.total_bytes = guard.total_bytes.saturating_sub(hist.total_bytes());
         }
-        if let Some(pos) = guard.lru.iter().position(|p| p == path) {
+        if let Some(pos) = guard.lru.iter().position(|entry| entry == path) {
             guard.lru.remove(pos);
         }
         guard.noop_streaks.remove(path);
@@ -339,7 +351,7 @@ impl EditStore {
         let guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Clipboard::start_batch(&guard.clipboard)
     }
 
@@ -348,7 +360,7 @@ impl EditStore {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clipboard.commit_from(batch);
     }
 
@@ -358,8 +370,11 @@ impl EditStore {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.noop_streaks.entry(path.to_owned()).or_insert((payload_hash, 0));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard
+            .noop_streaks
+            .entry(path.to_owned())
+            .or_insert((payload_hash, 0));
         if entry.0 == payload_hash {
             entry.1 = entry.1.saturating_add(1);
         } else {
@@ -373,7 +388,7 @@ impl EditStore {
         let mut guard = self
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.noop_streaks.remove(path);
     }
 }

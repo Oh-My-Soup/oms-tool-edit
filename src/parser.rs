@@ -2,16 +2,48 @@
 //! keeping `+` payload lines strictly verbatim and enforcing `CUT`-before-`REM` ordering
 //! and non-overlapping spans.
 
-use crate::error::{EditError, Rejection};
-use crate::tokenizer::{BlockTarget, Token};
-use crate::types::{Anchor, BlockMode, Cursor, Edit, FileOp, PasteTarget};
 use std::collections::BTreeSet;
+
+use crate::{
+    error::{EditError, Rejection},
+    tokenizer::{BlockTarget, ParsedRange, Token},
+    types::{Anchor, BlockMode, Cursor, Edit, FileOp, PasteTarget},
+};
 
 /// Parsed operations for a single file section.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedSectionOps {
     pub edits: Vec<Edit>,
     pub file_ops: Vec<FileOp>,
+}
+
+enum PutTarget {
+    Replace {
+        range: ParsedRange,
+        register: Option<String>,
+    },
+    Block {
+        anchor: Anchor,
+        register: Option<String>,
+    },
+    InsertBefore {
+        anchor: Anchor,
+        register: Option<String>,
+    },
+    InsertAfter {
+        anchor: Anchor,
+        register: Option<String>,
+    },
+    InsertAfterBlock {
+        anchor: Anchor,
+        register: Option<String>,
+    },
+    Bof {
+        register: Option<String>,
+    },
+    Eof {
+        register: Option<String>,
+    },
 }
 
 /// Parse all body tokens belonging to one file section.
@@ -21,8 +53,8 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
     let mut saw_rem = false;
 
     let mut idx = 0usize;
-    while idx < tokens.len() {
-        match &tokens[idx] {
+    while let Some(token) = tokens.get(idx) {
+        match token {
             Token::Blank { .. } => {
                 idx += 1;
             }
@@ -44,17 +76,12 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
 
                 // Collect any immediately following `+` payload lines verbatim.
                 let mut payload = Vec::new();
-                while idx < tokens.len() {
-                    match &tokens[idx] {
-                        Token::PayloadLiteral { text, .. } => {
-                            payload.push(text.clone());
-                            idx += 1;
-                        }
-                        _ => break,
-                    }
+                while let Some(Token::PayloadLiteral { text, .. }) = tokens.get(idx) {
+                    payload.push(text.clone());
+                    idx += 1;
                 }
 
-                match target {
+                let put_target = match target {
                     BlockTarget::Rem => {
                         if !payload.is_empty() {
                             return Err(EditError::parse(format!(
@@ -63,6 +90,7 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
                         }
                         saw_rem = true;
                         file_ops.push(FileOp::Remove);
+                        continue;
                     }
                     BlockTarget::Move { dest } => {
                         if !payload.is_empty() {
@@ -71,6 +99,7 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
                             )));
                         }
                         file_ops.push(FileOp::Move { dest });
+                        continue;
                     }
                     BlockTarget::Cut { range, register } => {
                         if !payload.is_empty() {
@@ -83,6 +112,7 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
                             end: range.end,
                             register,
                         });
+                        continue;
                     }
                     BlockTarget::CutBlock { anchor, register } => {
                         if !payload.is_empty() {
@@ -92,25 +122,42 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
                             )));
                         }
                         edits.push(Edit::CutBlock { anchor, register });
+                        continue;
                     }
-                    other => {
-                        let is_paste = !had_colon;
-                        if is_paste {
-                            if !payload.is_empty() {
-                                return Err(EditError::parse(format!(
-                                    "Line {op_line}: `PUT` with `+` body lines must end its header with `:` (e.g. `PUT 1.=2:`)."
-                                )));
-                            }
-                            emit_paste(&other, op_line, &mut edits)?;
-                        } else {
-                            if payload.is_empty() {
-                                return Err(EditError::parse(format!(
-                                    "Line {op_line}: empty `PUT` body. To delete lines, use `CUT N.=M` or `CUT N*`; for a blank line use lone `+`."
-                                )));
-                            }
-                            emit_body_put(&other, payload, &mut edits)?;
-                        }
+                    BlockTarget::Replace { range, register } => {
+                        PutTarget::Replace { range, register }
                     }
+                    BlockTarget::Block { anchor, register } => {
+                        PutTarget::Block { anchor, register }
+                    }
+                    BlockTarget::InsertBefore { anchor, register } => {
+                        PutTarget::InsertBefore { anchor, register }
+                    }
+                    BlockTarget::InsertAfter { anchor, register } => {
+                        PutTarget::InsertAfter { anchor, register }
+                    }
+                    BlockTarget::InsertAfterBlock { anchor, register } => {
+                        PutTarget::InsertAfterBlock { anchor, register }
+                    }
+                    BlockTarget::Bof { register } => PutTarget::Bof { register },
+                    BlockTarget::Eof { register } => PutTarget::Eof { register },
+                };
+
+                let is_paste = !had_colon;
+                if is_paste {
+                    if !payload.is_empty() {
+                        return Err(EditError::parse(format!(
+                            "Line {op_line}: `PUT` with `+` body lines must end its header with `:` (e.g. `PUT 1.=2:`)."
+                        )));
+                    }
+                    emit_paste(&put_target, op_line, &mut edits)?;
+                } else {
+                    if payload.is_empty() {
+                        return Err(EditError::parse(format!(
+                            "Line {op_line}: empty `PUT` body. To delete lines, use `CUT N.=M` or `CUT N*`; for a blank line use lone `+`."
+                        )));
+                    }
+                    emit_body_put(&put_target, payload, &mut edits);
                 }
             }
             Token::PayloadLiteral { line_num, .. } => {
@@ -150,9 +197,9 @@ pub fn parse_section_tokens(tokens: &[Token]) -> Result<ParsedSectionOps, EditEr
     Ok(ParsedSectionOps { edits, file_ops })
 }
 
-fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Result<(), EditError> {
+fn emit_paste(target: &PutTarget, line_num: u32, edits: &mut Vec<Edit>) -> Result<(), EditError> {
     match target {
-        BlockTarget::Replace { range, register } => {
+        PutTarget::Replace { range, register } => {
             let Some(reg) = register.clone() else {
                 return Err(EditError::parse(format!(
                     "Line {line_num}: `PUT {}.={}` over a range requires a named register `@name` (or trailing `:` with `+` body lines).",
@@ -168,7 +215,7 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::Block { anchor, register } => {
+        PutTarget::Block { anchor, register } => {
             let Some(reg) = register.clone() else {
                 return Err(EditError::parse(format!(
                     "Line {line_num}: `PUT {}*` over a block requires a named register `@name` (or trailing `:` with `+` body lines).",
@@ -183,7 +230,7 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::InsertAfterBlock { anchor, register } => {
+        PutTarget::InsertAfterBlock { anchor, register } => {
             edits.push(Edit::Block {
                 anchor: *anchor,
                 mode: BlockMode::InsertAfter,
@@ -192,7 +239,7 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::Bof { register } => {
+        PutTarget::Bof { register } => {
             edits.push(Edit::Paste {
                 at: PasteTarget::Gap {
                     cursor: Cursor::Bof,
@@ -201,7 +248,7 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::Eof { register } => {
+        PutTarget::Eof { register } => {
             edits.push(Edit::Paste {
                 at: PasteTarget::Gap {
                     cursor: Cursor::Eof,
@@ -210,7 +257,7 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::InsertBefore { anchor, register } => {
+        PutTarget::InsertBefore { anchor, register } => {
             edits.push(Edit::Paste {
                 at: PasteTarget::Gap {
                     cursor: Cursor::BeforeAnchor(*anchor),
@@ -219,7 +266,7 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::InsertAfter { anchor, register } => {
+        PutTarget::InsertAfter { anchor, register } => {
             edits.push(Edit::Paste {
                 at: PasteTarget::Gap {
                     cursor: Cursor::AfterAnchor(*anchor),
@@ -228,20 +275,12 @@ fn emit_paste(target: &BlockTarget, line_num: u32, edits: &mut Vec<Edit>) -> Res
             });
             Ok(())
         }
-        BlockTarget::Cut { .. }
-        | BlockTarget::CutBlock { .. }
-        | BlockTarget::Rem
-        | BlockTarget::Move { .. } => unreachable!("handled prior to emit_paste"),
     }
 }
 
-fn emit_body_put(
-    target: &BlockTarget,
-    payload: Vec<String>,
-    edits: &mut Vec<Edit>,
-) -> Result<(), EditError> {
+fn emit_body_put(target: &PutTarget, payload: Vec<String>, edits: &mut Vec<Edit>) {
     match target {
-        BlockTarget::Replace { range, .. } => {
+        PutTarget::Replace { range, .. } => {
             for line in payload {
                 edits.push(Edit::Insert {
                     cursor: Cursor::BeforeAnchor(range.start),
@@ -256,27 +295,24 @@ fn emit_body_put(
                     index: 0,
                 });
             }
-            Ok(())
         }
-        BlockTarget::Block { anchor, .. } => {
+        PutTarget::Block { anchor, .. } => {
             edits.push(Edit::Block {
                 anchor: *anchor,
                 mode: BlockMode::Replace,
                 lines: payload,
                 register: None,
             });
-            Ok(())
         }
-        BlockTarget::InsertAfterBlock { anchor, .. } => {
+        PutTarget::InsertAfterBlock { anchor, .. } => {
             edits.push(Edit::Block {
                 anchor: *anchor,
                 mode: BlockMode::InsertAfter,
                 lines: payload,
                 register: None,
             });
-            Ok(())
         }
-        BlockTarget::Bof { .. } => {
+        PutTarget::Bof { .. } => {
             for line in payload {
                 edits.push(Edit::Insert {
                     cursor: Cursor::Bof,
@@ -285,9 +321,8 @@ fn emit_body_put(
                     index: 0,
                 });
             }
-            Ok(())
         }
-        BlockTarget::Eof { .. } => {
+        PutTarget::Eof { .. } => {
             for line in payload {
                 edits.push(Edit::Insert {
                     cursor: Cursor::Eof,
@@ -296,9 +331,8 @@ fn emit_body_put(
                     index: 0,
                 });
             }
-            Ok(())
         }
-        BlockTarget::InsertBefore { anchor, .. } => {
+        PutTarget::InsertBefore { anchor, .. } => {
             for line in payload {
                 edits.push(Edit::Insert {
                     cursor: Cursor::BeforeAnchor(*anchor),
@@ -307,9 +341,8 @@ fn emit_body_put(
                     index: 0,
                 });
             }
-            Ok(())
         }
-        BlockTarget::InsertAfter { anchor, .. } => {
+        PutTarget::InsertAfter { anchor, .. } => {
             for line in payload {
                 edits.push(Edit::Insert {
                     cursor: Cursor::AfterAnchor(*anchor),
@@ -318,12 +351,7 @@ fn emit_body_put(
                     index: 0,
                 });
             }
-            Ok(())
         }
-        BlockTarget::Cut { .. }
-        | BlockTarget::CutBlock { .. }
-        | BlockTarget::Rem
-        | BlockTarget::Move { .. } => unreachable!("handled prior to emit_body_put"),
     }
 }
 
@@ -358,7 +386,7 @@ pub(crate) fn validate_section_invariants(
     if rem_count > 0 {
         let has_non_cut = edits
             .iter()
-            .any(|e| !matches!(e, Edit::Cut { .. } | Edit::CutBlock { .. }));
+            .any(|edit| !matches!(edit, Edit::Cut { .. } | Edit::CutBlock { .. }));
         if has_non_cut {
             return Err(EditError::parse(
                 "Cannot combine `REM` with `PUT` edits in the same file section (only `CUT` before `REM` is permitted).",

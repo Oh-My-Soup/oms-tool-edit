@@ -1,8 +1,10 @@
 //! Line tokenizer for hashline edit scripts.
 
-use crate::error::EditError;
-use crate::hash::{is_snapshot_tag, NEW_FILE_TAG};
-use crate::types::Anchor;
+use crate::{
+    error::EditError,
+    hash::{NEW_FILE_TAG, is_snapshot_tag},
+    types::Anchor,
+};
 
 pub const BEGIN_PATCH_MARKER: &str = "*** Begin Patch";
 pub const END_PATCH_MARKER: &str = "*** End Patch";
@@ -199,10 +201,13 @@ pub fn classify_line(line: &str, line_num: u32) -> Result<Token, EditError> {
 /// Parse `[PATH#TAG]` (or `["PATH WITH SPACES"#TAG]` or `[PATH]`).
 /// Returns `Ok(None)` if `trimmed` is not bracket-delimited like a section header.
 pub fn try_parse_section_header(trimmed: &str, line_num: u32) -> Result<Option<Token>, EditError> {
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+    let Some(raw_inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
         return Ok(None);
-    }
-    let inner = trimmed[1..trimmed.len() - 1].trim();
+    };
+    let inner = raw_inner.trim();
     if inner.is_empty() {
         return Err(EditError::parse(format!(
             "Line {line_num}: empty section header `[]`. Expected `[path#TAG]`."
@@ -221,9 +226,9 @@ pub fn try_parse_section_header(trimmed: &str, line_num: u32) -> Result<Option<T
                 "Line {line_num}: unexpected trailing text `{rest}` in section header `{trimmed}`."
             )));
         }
-    } else if let Some(hash_pos) = inner.rfind('#') {
-        let candidate_tag = inner[hash_pos + 1..].trim();
-        let candidate_path = inner[..hash_pos].trim();
+    } else if let Some((raw_path, raw_tag)) = inner.rsplit_once('#') {
+        let candidate_tag = raw_tag.trim();
+        let candidate_path = raw_path.trim();
         if !candidate_path.is_empty()
             && (is_snapshot_tag(candidate_tag)
                 || candidate_tag.eq_ignore_ascii_case(NEW_FILE_TAG)
@@ -467,25 +472,30 @@ fn parse_inclusive_range(
 ) -> Result<ParsedRange, EditError> {
     let Some((lhs, rhs)) = locator.split_once(".=") else {
         // Provide helpful diagnostics for common model typos (`N..M`, `N-M`, single `N`).
-        if let Some((a, b)) = locator.split_once("..=").or_else(|| locator.split_once("..")) {
-            if a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()) {
-                return Err(EditError::parse(format!(
-                    "Line {line_num}: use `.=` for inclusive line ranges: `{keyword} {a}.={b}` (got `{locator}`)."
-                )));
-            }
-        }
-        if let Some((a, b)) = locator.split_once('-') {
-            if !a.is_empty()
-                && !b.is_empty()
-                && a.bytes().all(|c| c.is_ascii_digit())
-                && b.bytes().all(|c| c.is_ascii_digit())
+        if let Some((start_str, end_str)) = locator
+            .split_once("..=")
+            .or_else(|| locator.split_once(".."))
+        {
+            if start_str.bytes().all(|byte| byte.is_ascii_digit())
+                && end_str.bytes().all(|byte| byte.is_ascii_digit())
             {
                 return Err(EditError::parse(format!(
-                    "Line {line_num}: use `.=` for inclusive line ranges: `{keyword} {a}.={b}` (got `{locator}`)."
+                    "Line {line_num}: use `.=` for inclusive line ranges: `{keyword} {start_str}.={end_str}` (got `{locator}`)."
                 )));
             }
         }
-        if !locator.is_empty() && locator.bytes().all(|c| c.is_ascii_digit()) {
+        if let Some((start_str, end_str)) = locator.split_once('-') {
+            if !start_str.is_empty()
+                && !end_str.is_empty()
+                && start_str.bytes().all(|byte| byte.is_ascii_digit())
+                && end_str.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(EditError::parse(format!(
+                    "Line {line_num}: use `.=` for inclusive line ranges: `{keyword} {start_str}.={end_str}` (got `{locator}`)."
+                )));
+            }
+        }
+        if !locator.is_empty() && locator.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(EditError::parse(format!(
                 "Line {line_num}: single-line `{keyword}` requires an explicit range: `{keyword} {locator}.={locator}` (or `{keyword} {locator}*` for a block)."
             )));
@@ -509,7 +519,7 @@ fn parse_inclusive_range(
 }
 
 fn parse_positive_line(raw: &str, line_num: u32, full_locator: &str) -> Result<u32, EditError> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(EditError::parse(format!(
             "Line {line_num}: expected 1-indexed line number in locator `{full_locator}`."
         )));
@@ -536,7 +546,7 @@ fn parse_register_name(raw: &str, line_num: u32) -> Result<String, EditError> {
     if name.is_empty()
         || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
     {
         return Err(EditError::parse(format!(
             "Line {line_num}: invalid clipboard register `{raw}` (use `@name` with letters, digits, `_`, or `-`)."
@@ -546,15 +556,15 @@ fn parse_register_name(raw: &str, line_num: u32) -> Result<String, EditError> {
 }
 
 fn parse_quoted_string(input: &str, line_num: u32) -> Result<(String, &str), EditError> {
-    let mut chars = input.char_indices();
-    if chars.next().map(|(_, c)| c) != Some('"') {
+    let Some(after_open) = input.strip_prefix('"') else {
         return Err(EditError::parse(format!(
             "Line {line_num}: expected opening `\"`."
         )));
-    }
+    };
+    let mut chars = after_open.chars();
     let mut out = String::new();
     let mut escaped = false;
-    for (idx, ch) in chars {
+    while let Some(ch) = chars.next() {
         if escaped {
             match ch {
                 '"' | '\\' => out.push(ch),
@@ -573,7 +583,7 @@ fn parse_quoted_string(input: &str, line_num: u32) -> Result<(String, &str), Edi
             continue;
         }
         if ch == '"' {
-            return Ok((out, &input[idx + 1..]));
+            return Ok((out, chars.as_str()));
         }
         out.push(ch);
     }

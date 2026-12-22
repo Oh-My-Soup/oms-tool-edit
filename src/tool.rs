@@ -3,17 +3,23 @@
 //! Mediates 100% of filesystem reads, atomic writes, renames, and deletions strictly
 //! through `ctx.host_caps` (`HostCapProxy`) with live fencing epochs.
 
-use crate::engine::{apply_patch_transactional, BrokerFileBackend, PatchExecError, MAX_EDIT_FILE_BYTES};
-use crate::store::EditStore;
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ContentBlock, FsConstraints, LeaseEpoch,
-    MountMode, PolicyEpoch, ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ConflictFootprint, ContentBlock,
+    FsConstraints, LeaseEpoch, MountMode, PolicyEpoch, ResourceHandleId, SchedulingClass,
+    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use serde_json::json;
+
+use crate::{
+    engine::{BrokerFileBackend, MAX_EDIT_FILE_BYTES, PatchExecError, apply_patch_transactional},
+    store::EditStore,
+};
+
+/// Canonical tool identifier for the hashline editor.
+pub const EDIT_TOOL_ID: &str = "edit";
 
 /// Default root handle advertised in `HashlineEditTool::descriptor` and used when omitted.
 pub const DEFAULT_ROOT_HANDLE: &str = "workspace";
@@ -101,13 +107,49 @@ fn extract_fencing_epochs(
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "DEFAULT_ROOT_HANDLE is a constant valid handle id"
+)]
+fn resolved_default_handle(configured: &str) -> ResourceHandleId {
+    ResourceHandleId::new(configured)
+        .unwrap_or_else(|_| ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static handle"))
+}
+
+fn edit_capabilities(root_handle: ResourceHandleId) -> Vec<CapabilitySpec> {
+    vec![
+        CapabilitySpec::FsRead {
+            root_handle: root_handle.clone(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(MAX_EDIT_FILE_BYTES as u64),
+                allow_list_dir: false,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        },
+        CapabilitySpec::FsWrite {
+            root_handle,
+            subpath: None,
+            max_write_bytes: Some(MAX_EDIT_FILE_BYTES as u64),
+        },
+    ]
+}
+
+fn workspace_write_footprint(root_handle: ResourceHandleId) -> ConflictFootprint {
+    ConflictFootprint {
+        read_resources: vec![root_handle.clone()],
+        write_resources: vec![root_handle],
+        ..ConflictFootprint::default()
+    }
+}
+
 #[async_trait]
 impl Tool for HashlineEditTool {
     fn descriptor(&self) -> ToolDescriptor {
-        let root_handle = ResourceHandleId::new(&self.default_root_handle)
-            .unwrap_or_else(|_| ResourceHandleId::new(DEFAULT_ROOT_HANDLE).expect("static handle"));
+        let root_handle = resolved_default_handle(&self.default_root_handle);
         ToolDescriptor {
-            tool_id: "edit".to_owned(),
+            tool_id: EDIT_TOOL_ID.to_owned(),
             description: HASHLINE_TOOL_DESCRIPTION.to_owned(),
             input_schema_json: json!({
                 "type": "object",
@@ -127,28 +169,35 @@ impl Tool for HashlineEditTool {
                 "required": ["patch"]
             }),
             scheduling_class: SchedulingClass::Write,
-            conflict_footprint: None,
+            conflict_footprint: Some(workspace_write_footprint(root_handle.clone())),
             approval_severity: ApprovalSeverity::Medium,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: vec![
-                CapabilitySpec::FsRead {
-                    root_handle: root_handle.clone(),
-                    subpath: None,
-                    constraints: FsConstraints {
-                        max_read_bytes: Some(MAX_EDIT_FILE_BYTES as u64),
-                        allow_list_dir: false,
-                        allow_subdirectories: true,
-                        allowed_extensions: Vec::new(),
-                    },
-                },
-                CapabilitySpec::FsWrite {
-                    root_handle,
-                    subpath: None,
-                    max_write_bytes: Some(MAX_EDIT_FILE_BYTES as u64),
-                },
-            ],
+            required_capabilities: edit_capabilities(root_handle),
         }
+    }
+
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let handle = match arguments
+            .get("root_handle")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(raw) => ResourceHandleId::new(raw)?,
+            None => resolved_default_handle(&self.default_root_handle),
+        };
+        Ok(edit_capabilities(handle))
+    }
+
+    fn invocation_footprint(&self, arguments: &serde_json::Value) -> Option<ConflictFootprint> {
+        let handle = arguments
+            .get("root_handle")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|raw| ResourceHandleId::new(raw).ok())
+            .unwrap_or_else(|| resolved_default_handle(&self.default_root_handle));
+        Some(workspace_write_footprint(handle))
     }
 
     async fn execute(
@@ -162,10 +211,8 @@ impl Tool for HashlineEditTool {
             ));
         }
 
-        let input: EditToolInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid edit arguments: {e}"))
-            })?;
+        let input: EditToolInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|err| SdkError::InvalidArgument(format!("invalid edit arguments: {err}")))?;
 
         let raw_handle = input
             .root_handle
@@ -175,7 +222,11 @@ impl Tool for HashlineEditTool {
         let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
 
         ctx.progress
-            .emit("staging hashline patch via host capability broker", None, None)
+            .emit(
+                "staging hashline patch via host capability broker",
+                None,
+                None,
+            )
             .await?;
 
         if ctx.cancel.is_cancelled() {
@@ -205,20 +256,20 @@ impl Tool for HashlineEditTool {
                     )
                     .await
                     .err()
-                    .map(|e| e.to_string());
+                    .map(|err| err.to_string());
 
                 let files_json: Vec<serde_json::Value> = outcome
                     .files
                     .iter()
-                    .map(|f| {
+                    .map(|file| {
                         json!({
-                            "path": f.path,
-                            "moved_from": f.moved_from,
-                            "created": f.created,
-                            "removed": f.removed,
-                            "old_tag": f.old_tag,
-                            "new_tag": f.new_tag,
-                            "warnings": f.warnings,
+                            "path": file.path,
+                            "moved_from": file.moved_from,
+                            "created": file.created,
+                            "removed": file.removed,
+                            "old_tag": file.old_tag,
+                            "new_tag": file.new_tag,
+                            "warnings": file.warnings,
                         })
                     })
                     .collect();
@@ -227,8 +278,13 @@ impl Tool for HashlineEditTool {
                     "files": files_json,
                     "file_count": outcome.files.len(),
                 });
-                if let Some(pw) = progress_warning {
-                    details["progress_warning"] = serde_json::Value::String(pw);
+                if let Some(warning) = progress_warning {
+                    if let Some(map) = details.as_object_mut() {
+                        map.insert(
+                            "progress_warning".to_owned(),
+                            serde_json::Value::String(warning),
+                        );
+                    }
                 }
 
                 Ok(ToolOutput {

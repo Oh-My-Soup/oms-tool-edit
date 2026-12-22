@@ -5,11 +5,14 @@
 //! consecutive duplicate `[PATH#TAG]` headers, and enforces balanced `*** Begin Patch` /
 //! `*** End Patch` envelopes.
 
-use crate::error::{EditError, Rejection};
-use crate::hash::{is_snapshot_tag, NEW_FILE_TAG};
-use crate::parser::{parse_section_tokens, ParsedSectionOps};
-use crate::tokenizer::{tokenize_all, BlockTarget, Token};
 use std::collections::HashMap;
+
+use crate::{
+    error::{EditError, Rejection},
+    hash::{NEW_FILE_TAG, is_snapshot_tag},
+    parser::{ParsedSectionOps, parse_section_tokens},
+    tokenizer::{BlockTarget, Token, tokenize_all},
+};
 
 /// Tag mode parsed from `[PATH#TAG]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +43,7 @@ impl PatchSection {
     pub fn is_header_only(&self) -> bool {
         self.tokens
             .iter()
-            .all(|t| matches!(t, Token::Blank { .. }))
+            .all(|tok| matches!(tok, Token::Blank { .. }))
     }
 
     /// Collect all explicit 1-indexed anchor lines referenced in this section.
@@ -108,7 +111,9 @@ pub fn parse_patch(raw_patch: &str) -> Result<Patch, EditError> {
             Token::Abort { line_num } => {
                 return Err(EditError::rejected(
                     Rejection::InvalidInput,
-                    format!("Line {line_num}: patch contains `*** Abort` marker; aborted without changes."),
+                    format!(
+                        "Line {line_num}: patch contains `*** Abort` marker; aborted without changes."
+                    ),
                 ));
             }
             Token::EnvelopeBegin { line_num } => {

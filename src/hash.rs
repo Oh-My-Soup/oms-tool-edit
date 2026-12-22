@@ -63,30 +63,34 @@ impl Xxh32 {
         // Fill partial 16-byte stripe buffer if non-empty.
         if self.mem_size > 0 {
             let needed = 16 - self.mem_size;
-            if input.len() < needed {
-                self.mem[self.mem_size..self.mem_size + input.len()].copy_from_slice(input);
+            if let Some((head, tail)) = input.split_at_checked(needed) {
+                if let Some(dst) = self.mem.get_mut(self.mem_size..) {
+                    dst.copy_from_slice(head);
+                }
+                let block = self.mem;
+                self.process_stripe(&block);
+                self.mem_size = 0;
+                input = tail;
+            } else {
+                if let Some(dst) = self.mem.get_mut(self.mem_size..self.mem_size + input.len()) {
+                    dst.copy_from_slice(input);
+                }
                 self.mem_size += input.len();
                 return;
             }
-            self.mem[self.mem_size..16].copy_from_slice(&input[..needed]);
-            let block = self.mem;
-            self.process_stripe(&block);
-            self.mem_size = 0;
-            input = &input[needed..];
         }
 
         // Process full 16-byte stripes directly from input.
-        while input.len() >= 16 {
-            let stripe: [u8; 16] = input[..16]
-                .try_into()
-                .expect("slice length checked >= 16");
-            self.process_stripe(&stripe);
-            input = &input[16..];
+        while let Some((stripe, rest)) = input.split_first_chunk::<16>() {
+            self.process_stripe(stripe);
+            input = rest;
         }
 
         // Buffer trailing bytes (< 16).
         if !input.is_empty() {
-            self.mem[..input.len()].copy_from_slice(input);
+            if let Some(dst) = self.mem.get_mut(..input.len()) {
+                dst.copy_from_slice(input);
+            }
             self.mem_size = input.len();
         }
     }
@@ -103,29 +107,29 @@ impl Xxh32 {
             self.seed.wrapping_add(PRIME32_5)
         };
 
-        h32 = h32.wrapping_add(self.total_len as u32);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "XXH32 specification adds total_len modulo 2^32"
+        )]
+        {
+            h32 = h32.wrapping_add(self.total_len as u32);
+        }
 
-        let mut i = 0usize;
-        while i + 4 <= self.mem_size {
-            let lane = u32::from_le_bytes([
-                self.mem[i],
-                self.mem[i + 1],
-                self.mem[i + 2],
-                self.mem[i + 3],
-            ]);
+        let mut rem = self.mem.get(..self.mem_size).unwrap_or(&[]);
+        while let Some((chunk, rest)) = rem.split_first_chunk::<4>() {
+            let lane = u32::from_le_bytes(*chunk);
             h32 = h32
                 .wrapping_add(lane.wrapping_mul(PRIME32_3))
                 .rotate_left(17)
                 .wrapping_mul(PRIME32_4);
-            i += 4;
+            rem = rest;
         }
 
-        while i < self.mem_size {
+        for &byte in rem {
             h32 = h32
-                .wrapping_add(u32::from(self.mem[i]).wrapping_mul(PRIME32_5))
+                .wrapping_add(u32::from(byte).wrapping_mul(PRIME32_5))
                 .rotate_left(11)
                 .wrapping_mul(PRIME32_1);
-            i += 1;
         }
 
         h32 ^= h32 >> 15;
@@ -176,18 +180,19 @@ pub fn xxh32(input: &[u8], seed: u32) -> u32 {
 #[must_use]
 pub fn xxh64(input: &[u8], seed: u64) -> u64 {
     let len = input.len();
-    let mut h64 = if len >= 32 {
+    let mut rem = input;
+    let mut h64 = if rem.len() >= 32 {
         let mut v1 = seed.wrapping_add(PRIME64_1).wrapping_add(PRIME64_2);
         let mut v2 = seed.wrapping_add(PRIME64_2);
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(PRIME64_1);
-        let mut idx = 0usize;
-        while idx + 32 <= len {
-            v1 = xxh64_round(v1, read_le_u64(input, idx));
-            v2 = xxh64_round(v2, read_le_u64(input, idx + 8));
-            v3 = xxh64_round(v3, read_le_u64(input, idx + 16));
-            v4 = xxh64_round(v4, read_le_u64(input, idx + 24));
-            idx += 32;
+        while let Some((stripe, rest)) = rem.split_first_chunk::<32>() {
+            let [lane1, lane2, lane3, lane4] = read_le_u64_stripe(stripe);
+            v1 = xxh64_round(v1, lane1);
+            v2 = xxh64_round(v2, lane2);
+            v3 = xxh64_round(v3, lane3);
+            v4 = xxh64_round(v4, lane4);
+            rem = rest;
         }
         let mut acc = v1
             .rotate_left(1)
@@ -205,34 +210,27 @@ pub fn xxh64(input: &[u8], seed: u64) -> u64 {
 
     h64 = h64.wrapping_add(len as u64);
 
-    let mut idx = (len / 32) * 32;
-    while idx + 8 <= len {
-        let k1 = xxh64_round(0, read_le_u64(input, idx));
+    while let Some((chunk, rest)) = rem.split_first_chunk::<8>() {
+        let k1 = xxh64_round(0, u64::from_le_bytes(*chunk));
         h64 ^= k1;
         h64 = h64
             .rotate_left(27)
             .wrapping_mul(PRIME64_1)
             .wrapping_add(PRIME64_4);
-        idx += 8;
+        rem = rest;
     }
-    if idx + 4 <= len {
-        let lane = u64::from(u32::from_le_bytes([
-            input[idx],
-            input[idx + 1],
-            input[idx + 2],
-            input[idx + 3],
-        ]));
+    if let Some((chunk, rest)) = rem.split_first_chunk::<4>() {
+        let lane = u64::from(u32::from_le_bytes(*chunk));
         h64 ^= lane.wrapping_mul(PRIME64_1);
         h64 = h64
             .rotate_left(23)
             .wrapping_mul(PRIME64_2)
             .wrapping_add(PRIME64_3);
-        idx += 4;
+        rem = rest;
     }
-    while idx < len {
-        h64 ^= u64::from(input[idx]).wrapping_mul(PRIME64_5);
+    for &byte in rem {
+        h64 ^= u64::from(byte).wrapping_mul(PRIME64_5);
         h64 = h64.rotate_left(11).wrapping_mul(PRIME64_1);
-        idx += 1;
     }
 
     h64 ^= h64 >> 33;
@@ -244,17 +242,24 @@ pub fn xxh64(input: &[u8], seed: u64) -> u64 {
 }
 
 #[inline]
-fn read_le_u64(buf: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-        buf[offset + 4],
-        buf[offset + 5],
-        buf[offset + 6],
-        buf[offset + 7],
-    ])
+const fn read_le_u64_stripe(stripe: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_le_bytes([
+            stripe[0], stripe[1], stripe[2], stripe[3], stripe[4], stripe[5], stripe[6], stripe[7],
+        ]),
+        u64::from_le_bytes([
+            stripe[8], stripe[9], stripe[10], stripe[11], stripe[12], stripe[13], stripe[14],
+            stripe[15],
+        ]),
+        u64::from_le_bytes([
+            stripe[16], stripe[17], stripe[18], stripe[19], stripe[20], stripe[21], stripe[22],
+            stripe[23],
+        ]),
+        u64::from_le_bytes([
+            stripe[24], stripe[25], stripe[26], stripe[27], stripe[28], stripe[29], stripe[30],
+            stripe[31],
+        ]),
+    ]
 }
 
 #[inline]
@@ -285,12 +290,16 @@ pub fn file_hash(text: &str) -> String {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
         let kept = line.trim_end_matches([' ', '\t', '\r']).len();
         if kept < line.len() {
-            hasher.update(&bytes[run_start..line_start + kept]);
+            if let Some(chunk) = bytes.get(run_start..line_start + kept) {
+                hasher.update(chunk);
+            }
             run_start = line_start + line.len();
         }
         line_start += segment.len();
     }
-    hasher.update(&bytes[run_start..]);
+    if let Some(tail) = bytes.get(run_start..) {
+        hasher.update(tail);
+    }
     format!("{:04X}", hasher.digest() & 0xffff)
 }
 
@@ -303,7 +312,7 @@ pub fn payload_hash(text: &str) -> u64 {
 /// Whether `tag` is a valid 4-hex snapshot tag (case-insensitive hex digits).
 #[must_use]
 pub fn is_snapshot_tag(tag: &str) -> bool {
-    tag.len() == FILE_HASH_LENGTH && tag.bytes().all(|b| b.is_ascii_hexdigit())
+    tag.len() == FILE_HASH_LENGTH && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Format a hashline file section header `[path#TAG]` (quoting `path` if it contains
@@ -312,7 +321,7 @@ pub fn is_snapshot_tag(tag: &str) -> bool {
 pub fn format_hashline_header(path: &str, tag: &str) -> String {
     if path
         .chars()
-        .any(|c| c.is_whitespace() || c == '#' || c == ']' || c == '"')
+        .any(|ch| ch.is_whitespace() || ch == '#' || ch == ']' || ch == '"')
     {
         let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
         format!("[\"{escaped}\"#{tag}]")
@@ -337,6 +346,10 @@ pub fn format_numbered_lines(text: &str, start_line: u32) -> String {
             output.push('\n');
         }
         let num = start_line.saturating_add(u32::try_from(idx).unwrap_or(u32::MAX));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "writing into String is infallible"
+        )]
         let _ = write!(output, "{num}:{line}");
     }
     output

@@ -26,35 +26,34 @@ pub mod tokenizer;
 pub mod tool;
 pub mod types;
 
-use oms_contracts::{ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
 use std::sync::Arc;
 
-pub use apply::{apply_edits, apply_edits_detailed, DetailedApplyResult};
+pub use apply::{DetailedApplyResult, apply_edits, apply_edits_detailed};
 pub use block::{resolve_block_at, resolve_block_edits};
 pub use diff::{format_updated_hunks, unified_diff};
 pub use engine::{
-    apply_patch_transactional, BackendError, BrokerFileBackend, FileBackend, FileOutcome,
-    PatchExecError, PatchOutcome, MAX_EDIT_FILE_BYTES,
+    BackendError, BrokerFileBackend, FileBackend, FileOutcome, MAX_EDIT_FILE_BYTES, PatchExecError,
+    PatchOutcome, apply_patch_transactional,
 };
 pub use error::{EditError, Rejection};
 pub use hash::{
-    file_hash, format_hashline_header, format_numbered_line, format_numbered_lines,
-    is_snapshot_tag, payload_hash, split_addressable_file_lines, xxh32, xxh64, Xxh32,
-    FILE_HASH_LENGTH, NEW_FILE_TAG,
+    FILE_HASH_LENGTH, NEW_FILE_TAG, Xxh32, file_hash, format_hashline_header, format_numbered_line,
+    format_numbered_lines, is_snapshot_tag, payload_hash, split_addressable_file_lines, xxh32,
+    xxh64,
 };
-pub use input::{parse_patch, Patch, PatchSection, SectionTag};
+pub use input::{Patch, PatchSection, SectionTag, parse_patch};
+use oms_contracts::{ContractSlot, TrustClass};
+use oms_sdk::{RpcToolServer, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use store::{
-    Clipboard, EditStore, Snapshot, DEFAULT_MAX_PATHS, DEFAULT_MAX_TOTAL_BYTES,
-    DEFAULT_MAX_VERSIONS_PER_PATH, MAX_SNAPSHOT_FILE_BYTES, NOOP_HARD_LIMIT,
+    Clipboard, DEFAULT_MAX_PATHS, DEFAULT_MAX_TOTAL_BYTES, DEFAULT_MAX_VERSIONS_PER_PATH,
+    EditStore, MAX_SNAPSHOT_FILE_BYTES, NOOP_HARD_LIMIT, Snapshot,
 };
 pub use text::{
-    detect_line_ending, normalize_to_lf, normalize_to_lf_with_map,
-    restore_lines_preserving_endings, restore_text, strip_bom, BomStrip, LineEnding, LineEndingMap,
+    BomStrip, LineEnding, LineEndingMap, detect_line_ending, normalize_to_lf,
+    normalize_to_lf_with_map, restore_lines_preserving_endings, restore_text, strip_bom,
 };
-pub use tool::{HashlineEditTool, DEFAULT_ROOT_HANDLE, HASHLINE_TOOL_DESCRIPTION};
+pub use tool::{DEFAULT_ROOT_HANDLE, EDIT_TOOL_ID, HASHLINE_TOOL_DESCRIPTION, HashlineEditTool};
 pub use types::{
     Anchor, ApplyResult, BlockMode, BlockOpKind, BlockResolution, BlockSpan, Cursor, Edit, FileOp,
     PasteTarget,

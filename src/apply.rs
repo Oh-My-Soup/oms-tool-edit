@@ -1,10 +1,12 @@
 //! Concrete verbatim hashline edit applier with explicit terminal-newline tracking,
 //! transactional clipboard staging, per-line origin tracking, and boundary-echo detection.
 
-use crate::clipboard::resolve_clipboard_edits;
-use crate::error::{EditError, Rejection};
-use crate::store::Clipboard;
-use crate::types::{ApplyResult, Cursor, Edit};
+use crate::{
+    clipboard::resolve_clipboard_edits,
+    error::{EditError, Rejection},
+    store::Clipboard,
+    types::{ApplyResult, Cursor, Edit},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Slot {
@@ -36,6 +38,10 @@ pub struct DetailedApplyResult {
     pub trailing_newline: bool,
 }
 
+fn usize_to_u32(val: usize) -> u32 {
+    u32::try_from(val).unwrap_or(u32::MAX)
+}
+
 /// Apply parsed edits (with blocks already resolved) verbatim to LF-normalized `text`.
 ///
 /// Clipboard updates are staged transactionally and published to `clipboard` ONLY if
@@ -45,7 +51,7 @@ pub fn apply_edits(
     edits: &[Edit],
     clipboard: Option<&mut Clipboard>,
 ) -> Result<ApplyResult, EditError> {
-    apply_edits_detailed(text, edits, clipboard).map(|d| d.apply)
+    apply_edits_detailed(text, edits, clipboard).map(|detailed| detailed.apply)
 }
 
 /// Same as [`apply_edits`], additionally returning per-line original indices and explicit
@@ -58,7 +64,10 @@ pub fn apply_edits_detailed(
     let (content_lines, had_trailing_nl) = split_content_and_trailing_nl(text);
 
     if edits.is_empty() {
-        let rendered_lines: Vec<String> = content_lines.iter().map(|s| (*s).to_owned()).collect();
+        let rendered_lines: Vec<String> = content_lines
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect();
         let line_origins: Vec<Option<usize>> = (0..content_lines.len()).map(Some).collect();
         return Ok(DetailedApplyResult {
             apply: ApplyResult {
@@ -74,8 +83,7 @@ pub fn apply_edits_detailed(
     // Stage clipboard mutations on a fork so errors NEVER mutate the caller's clipboard.
     let mut staged_clipboard = clipboard
         .as_deref()
-        .map(Clipboard::fork)
-        .unwrap_or_default();
+        .map_or_else(Clipboard::default, Clipboard::fork);
 
     let mut target = resolve_clipboard_edits(edits, &content_lines, &mut staged_clipboard)?;
 
@@ -83,7 +91,7 @@ pub fn apply_edits_detailed(
     // Allow legacy phantom-line end-of-range delete if file had a trailing newline (line `max_line + 1`)
     // ONLY on deletes (never on replacement start), matching upstream phantom-line leniency.
     if had_trailing_nl {
-        let phantom = (max_line + 1) as u32;
+        let phantom = usize_to_u32(max_line + 1);
         if target.iter().any(|edit| {
             matches!(
                 edit,
@@ -99,13 +107,14 @@ pub fn apply_edits_detailed(
                 format!("Line {phantom} does not exist (file has {max_line} lines)."),
             ));
         }
-        target.retain(|edit| !matches!(edit, Edit::Delete { anchor, .. } if anchor.line == phantom));
+        target
+            .retain(|edit| !matches!(edit, Edit::Delete { anchor, .. } if anchor.line == phantom));
     }
 
     for (index, edit) in target.iter_mut().enumerate() {
         match edit {
             Edit::Insert { index: idx, .. } | Edit::Delete { index: idx, .. } => {
-                *idx = index as u32;
+                *idx = usize_to_u32(index);
             }
             _ => {
                 return Err(EditError::apply(
@@ -119,12 +128,8 @@ pub fn apply_edits_detailed(
     check_boundary_echoes(&target, &content_lines)?;
 
     let mut changed_spans = Vec::new();
-    let (rendered_lines, line_origins, trailing_newline, first_changed_line) = render(
-        &content_lines,
-        had_trailing_nl,
-        &target,
-        &mut changed_spans,
-    );
+    let (rendered_lines, line_origins, trailing_newline, first_changed_line) =
+        render(&content_lines, had_trailing_nl, &target, &mut changed_spans);
 
     let mut rendered_lf = rendered_lines.join("\n");
     if trailing_newline && !rendered_lines.is_empty() {
@@ -153,8 +158,8 @@ pub fn apply_edits_detailed(
 fn validate_bounds(edits: &[Edit], max_line: usize) -> Result<(), EditError> {
     for edit in edits {
         let anchor_line = match edit {
-            Edit::Delete { anchor, .. } => Some(anchor.line),
-            Edit::Insert {
+            Edit::Delete { anchor, .. }
+            | Edit::Insert {
                 cursor: Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor),
                 ..
             } => Some(anchor.line),
@@ -177,55 +182,55 @@ fn validate_bounds(edits: &[Edit], max_line: usize) -> Result<(), EditError> {
 /// `M+1` at the bottom of the replacement body.
 fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError> {
     let max_line = lines.len();
-    let mut i = 0usize;
-    while i < edits.len() {
+    let line_at = |line_no: u32| -> Option<&str> {
+        line_no
+            .checked_sub(1)
+            .and_then(|zero| lines.get(zero as usize).copied())
+    };
+    let mut idx = 0usize;
+    while let Some(cur_edit) = edits.get(idx) {
         let Edit::Insert {
             cursor: Cursor::BeforeAnchor(start_anchor),
             replacement: true,
             ..
-        } = edits[i]
+        } = cur_edit
         else {
-            i += 1;
+            idx += 1;
             continue;
         };
 
         let mut payload = Vec::new();
-        while i < edits.len() {
-            if let Edit::Insert {
-                cursor: Cursor::BeforeAnchor(a),
-                text,
-                replacement: true,
-                ..
-            } = &edits[i]
-            {
-                if a.line == start_anchor.line {
-                    payload.push(text.as_str());
-                    i += 1;
-                    continue;
-                }
+        while let Some(Edit::Insert {
+            cursor: Cursor::BeforeAnchor(anchor),
+            text,
+            replacement: true,
+            ..
+        }) = edits.get(idx)
+        {
+            if anchor.line == start_anchor.line {
+                payload.push(text.as_str());
+                idx += 1;
+            } else {
+                break;
             }
-            break;
         }
 
         let mut del_start = start_anchor.line;
         let mut del_end = start_anchor.line;
         let mut del_count = 0usize;
-        while i < edits.len() {
-            if let Edit::Delete { anchor, .. } = edits[i] {
-                if del_count == 0 {
-                    del_start = anchor.line;
-                    del_end = anchor.line;
-                    del_count = 1;
-                    i += 1;
-                    continue;
-                } else if anchor.line == del_end + 1 {
-                    del_end = anchor.line;
-                    del_count += 1;
-                    i += 1;
-                    continue;
-                }
+        while let Some(Edit::Delete { anchor, .. }) = edits.get(idx) {
+            if del_count == 0 {
+                del_start = anchor.line;
+                del_end = anchor.line;
+                del_count = 1;
+                idx += 1;
+            } else if anchor.line == del_end + 1 {
+                del_end = anchor.line;
+                del_count += 1;
+                idx += 1;
+            } else {
+                break;
             }
-            break;
         }
 
         if del_count <= 1 || payload.len() <= 1 {
@@ -235,35 +240,68 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
         // Single-line adjacent boundary echoes.
         let one_line_leading = del_start > 1
             && !is_line_deleted(edits, del_start - 1)
-            && is_significant_echo_line(lines[(del_start - 2) as usize])
-            && payload[0] == lines[(del_start - 2) as usize]
-            && lines[(del_start - 1) as usize] != lines[(del_start - 2) as usize];
+            && matches!(
+                (
+                    payload.first().copied(),
+                    line_at(del_start - 1),
+                    line_at(del_start),
+                ),
+                (Some(first_pay), Some(prev_line), Some(start_line))
+                    if is_significant_echo_line(prev_line)
+                        && first_pay == prev_line
+                        && start_line != prev_line
+            );
 
         let one_line_trailing = (del_end as usize) < max_line
             && !is_line_deleted(edits, del_end + 1)
-            && is_significant_echo_line(lines[del_end as usize])
-            && *payload.last().expect("non-empty") == lines[del_end as usize]
-            && lines[(del_end - 1) as usize] != lines[del_end as usize];
+            && matches!(
+                (
+                    payload.last().copied(),
+                    line_at(del_end + 1),
+                    line_at(del_end),
+                ),
+                (Some(last_pay), Some(next_line), Some(end_line))
+                    if is_significant_echo_line(next_line)
+                        && last_pay == next_line
+                        && end_line != next_line
+            );
 
         // Independent two-line ordered adjacent boundary echoes (evaluated independently of
         // one-line matches so `payload[0..2] == lines[del_start-3..del_start-1]` fires properly!).
         let two_line_leading = del_start > 2
-            && payload.len() >= 2
             && !is_line_deleted(edits, del_start - 2)
             && !is_line_deleted(edits, del_start - 1)
-            && (is_significant_echo_line(lines[(del_start - 3) as usize])
-                || is_significant_echo_line(lines[(del_start - 2) as usize]))
-            && payload[0] == lines[(del_start - 3) as usize]
-            && payload[1] == lines[(del_start - 2) as usize];
+            && matches!(
+                (
+                    payload.first().copied(),
+                    payload.get(1).copied(),
+                    line_at(del_start - 2),
+                    line_at(del_start - 1),
+                ),
+                (Some(pay0), Some(pay1), Some(prev2), Some(prev1))
+                    if (is_significant_echo_line(prev2) || is_significant_echo_line(prev1))
+                        && pay0 == prev2
+                        && pay1 == prev1
+            );
 
         let two_line_trailing = ((del_end + 2) as usize) <= max_line
-            && payload.len() >= 2
             && !is_line_deleted(edits, del_end + 1)
             && !is_line_deleted(edits, del_end + 2)
-            && (is_significant_echo_line(lines[del_end as usize])
-                || is_significant_echo_line(lines[(del_end + 1) as usize]))
-            && payload[payload.len() - 2] == lines[del_end as usize]
-            && payload[payload.len() - 1] == lines[(del_end + 1) as usize];
+            && matches!(
+                (
+                    payload
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|pos| payload.get(pos).copied()),
+                    payload.last().copied(),
+                    line_at(del_end + 1),
+                    line_at(del_end + 2),
+                ),
+                (Some(pay_penult), Some(pay_last), Some(next1), Some(next2))
+                    if (is_significant_echo_line(next1) || is_significant_echo_line(next2))
+                        && pay_penult == next1
+                        && pay_last == next2
+            );
 
         if (one_line_leading || two_line_leading) && (one_line_trailing || two_line_trailing) {
             return Err(EditError::rejected(
@@ -284,7 +322,7 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
                 Rejection::AmbiguousBoundary,
                 format!(
                     "Ambiguous leading boundary echo in `PUT {del_start}.={del_end}:`: payload starts with untouched context starting at line {ctx_line} (`{}`). Drop those context lines from the body or widen the range to start at line {ctx_line}.",
-                    lines[(ctx_line - 1) as usize].trim(),
+                    line_at(ctx_line).unwrap_or("").trim(),
                 ),
             ));
         }
@@ -299,7 +337,7 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
                 Rejection::AmbiguousBoundary,
                 format!(
                     "Ambiguous trailing boundary echo in `PUT {del_start}.={del_end}:`: payload ends with untouched context through line {ctx_end} (`{}`). Drop those context lines from the body or widen the range to end at line {ctx_end}.",
-                    lines[del_end as usize].trim(),
+                    line_at(del_end + 1).unwrap_or("").trim(),
                 ),
             ));
         }
@@ -310,7 +348,7 @@ fn check_boundary_echoes(edits: &[Edit], lines: &[&str]) -> Result<(), EditError
 fn is_line_deleted(edits: &[Edit], line: u32) -> bool {
     edits
         .iter()
-        .any(|e| matches!(e, Edit::Delete { anchor, .. } if anchor.line == line))
+        .any(|edit| matches!(edit, Edit::Delete { anchor, .. } if anchor.line == line))
 }
 
 fn is_significant_echo_line(line: &str) -> bool {
@@ -320,7 +358,7 @@ fn is_significant_echo_line(line: &str) -> bool {
     }
     !trimmed
         .bytes()
-        .all(|b| matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b','))
+        .all(|byte| matches!(byte, b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b','))
 }
 
 /// Ascending single-pass verbatim renderer preserving explicit terminal-newline state and
@@ -332,10 +370,12 @@ fn render<'a>(
     spans: &mut Vec<(u32, u32)>,
 ) -> (Vec<String>, Vec<Option<usize>>, bool, Option<u32>) {
     let touched = |before: usize, after: usize| {
+        let before_u32 = usize_to_u32(before);
+        let after_u32 = usize_to_u32(after);
         if after > before {
-            (before as u32 + 1, after as u32)
+            (before_u32.saturating_add(1), after_u32)
         } else {
-            ((before as u32).max(1), (before as u32 + 1).max(1))
+            (before_u32.max(1), before_u32.saturating_add(1).max(1))
         }
     };
 
@@ -387,30 +427,35 @@ fn render<'a>(
     let mut copied = 0usize;
 
     for group in anchored.chunk_by(|left, right| left.0 == right.0) {
-        let line = group[0].0;
+        let Some(&(line, _, _)) = group.first() else {
+            continue;
+        };
         let index = (line - 1) as usize;
         let end = index.min(original.len());
-        for orig_i in copied.min(end)..end {
-            out_lines.push(original[orig_i].to_owned());
-            out_origins.push(Some(orig_i));
+        let start_copy = copied.min(end);
+        if let Some(unchanged) = original.get(start_copy..end) {
+            for (offset, &orig_text) in unchanged.iter().enumerate() {
+                out_lines.push(orig_text.to_owned());
+                out_origins.push(Some(start_copy + offset));
+            }
         }
 
         let before = out_lines.len();
-        for entry in group.iter().filter(|e| e.1 == Slot::Before) {
+        for entry in group.iter().filter(|item| item.1 == Slot::Before) {
             out_lines.push(entry.2.to_owned());
             out_origins.push(None);
         }
-        for entry in group.iter().filter(|e| e.1 == Slot::Replacement) {
+        for entry in group.iter().filter(|item| item.1 == Slot::Replacement) {
             out_lines.push(entry.2.to_owned());
             out_origins.push(None);
         }
-        if !group.iter().any(|e| e.1 == Slot::Delete) {
+        if !group.iter().any(|item| item.1 == Slot::Delete) {
             if let Some(&orig_text) = original.get(index) {
                 out_lines.push(orig_text.to_owned());
                 out_origins.push(Some(index));
             }
         }
-        for entry in group.iter().filter(|e| e.1 == Slot::After) {
+        for entry in group.iter().filter(|item| item.1 == Slot::After) {
             out_lines.push(entry.2.to_owned());
             out_origins.push(None);
         }
@@ -427,8 +472,8 @@ fn render<'a>(
     let was_empty = original.is_empty();
 
     if !bof.is_empty() {
-        let count = bof.len() as u32;
-        let mut new_lines: Vec<String> = bof.iter().map(|s| (*s).to_owned()).collect();
+        let count = usize_to_u32(bof.len());
+        let mut new_lines: Vec<String> = bof.iter().map(|row| (*row).to_owned()).collect();
         let mut new_origins: Vec<Option<usize>> = vec![None; bof.len()];
         new_lines.extend(out_lines);
         new_origins.extend(out_origins);
@@ -449,8 +494,10 @@ fn render<'a>(
             out_lines.push(row.to_owned());
             out_origins.push(None);
         }
-        spans.push((at as u32, (at + count - 1) as u32));
-        first = Some(first.map_or(at as u32, |old| old.min(at as u32)));
+        let at_u32 = usize_to_u32(at);
+        let end_u32 = usize_to_u32(at + count - 1);
+        spans.push((at_u32, end_u32));
+        first = Some(first.map_or(at_u32, |old| old.min(at_u32)));
     }
 
     // Preserve the original terminal newline state explicitly:

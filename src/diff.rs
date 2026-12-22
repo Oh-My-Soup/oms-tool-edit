@@ -1,13 +1,23 @@
 //! Compact unified diff generator (terminal-newline aware, clean `/dev/null` headers)
 //! and post-edit hashline context hunk formatter.
 
-use crate::apply::split_content_and_trailing_nl;
-use crate::hash::{format_hashline_header, split_addressable_file_lines};
-use std::collections::BTreeSet;
-use std::fmt::Write as _;
+use std::{collections::BTreeSet, fmt::Write as _};
+
+use crate::{
+    apply::split_content_and_trailing_nl,
+    hash::{format_hashline_header, split_addressable_file_lines},
+};
 
 const CONTEXT_LINES: usize = 3;
 const MAX_LCS_CELLS: usize = 2_000_000;
+
+fn push_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String is infallible"
+    )]
+    let _ = out.write_fmt(args);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiffOp<'a> {
@@ -41,14 +51,14 @@ pub fn unified_diff(old_path: &str, new_path: &str, old_lf: &str, new_lf: &str) 
 
     let mut out = String::new();
     if old_path == "/dev/null" {
-        let _ = writeln!(out, "--- /dev/null");
+        out.push_str("--- /dev/null\n");
     } else {
-        let _ = writeln!(out, "--- a/{old_path}");
+        push_fmt(&mut out, format_args!("--- a/{old_path}\n"));
     }
     if new_path == "/dev/null" {
-        let _ = writeln!(out, "+++ /dev/null");
+        out.push_str("+++ /dev/null\n");
     } else {
-        let _ = writeln!(out, "+++ b/{new_path}");
+        push_fmt(&mut out, format_args!("+++ b/{new_path}\n"));
     }
 
     let change_indices: Vec<usize> = ops
@@ -96,33 +106,43 @@ pub fn unified_diff(old_path: &str, new_path: &str, old_lf: &str, new_lf: &str) 
     let last_new_line = new_lines.len();
 
     for (start, end) in ranges {
-        let old_start = if old_lines.is_empty() { 0 } else { old_coords[start] };
-        let new_start = if new_lines.is_empty() { 0 } else { new_coords[start] };
-        let old_count = old_coords[end] - old_coords[start];
-        let new_count = new_coords[end] - new_coords[start];
-        let _ = writeln!(
-            out,
-            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        let old_s = old_coords.get(start).copied().unwrap_or(0);
+        let new_s = new_coords.get(start).copied().unwrap_or(0);
+        let old_e = old_coords.get(end).copied().unwrap_or(old_s);
+        let new_e = new_coords.get(end).copied().unwrap_or(new_s);
+        let old_start = if old_lines.is_empty() { 0 } else { old_s };
+        let new_start = if new_lines.is_empty() { 0 } else { new_s };
+        let old_count = old_e.saturating_sub(old_s);
+        let new_count = new_e.saturating_sub(new_s);
+        push_fmt(
+            &mut out,
+            format_args!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"),
         );
-        for (offset, op) in ops[start..end].iter().enumerate() {
+        for (offset, op) in ops.get(start..end).unwrap_or(&[]).iter().enumerate() {
             let op_idx = start + offset;
+            let cur_old = old_coords.get(op_idx).copied().unwrap_or(0);
+            let cur_new = new_coords.get(op_idx).copied().unwrap_or(0);
             match op {
                 DiffOp::Equal(line) => {
-                    let _ = writeln!(out, " {line}");
-                    if !old_has_nl && old_coords[op_idx] == last_old_line && !new_has_nl && new_coords[op_idx] == last_new_line {
-                        let _ = writeln!(out, "\\ No newline at end of file");
+                    push_fmt(&mut out, format_args!(" {line}\n"));
+                    if !old_has_nl
+                        && cur_old == last_old_line
+                        && !new_has_nl
+                        && cur_new == last_new_line
+                    {
+                        out.push_str("\\ No newline at end of file\n");
                     }
                 }
                 DiffOp::Delete(line) => {
-                    let _ = writeln!(out, "-{line}");
-                    if !old_has_nl && old_coords[op_idx] == last_old_line {
-                        let _ = writeln!(out, "\\ No newline at end of file");
+                    push_fmt(&mut out, format_args!("-{line}\n"));
+                    if !old_has_nl && cur_old == last_old_line {
+                        out.push_str("\\ No newline at end of file\n");
                     }
                 }
                 DiffOp::Insert(line) => {
-                    let _ = writeln!(out, "+{line}");
-                    if !new_has_nl && new_coords[op_idx] == last_new_line {
-                        let _ = writeln!(out, "\\ No newline at end of file");
+                    push_fmt(&mut out, format_args!("+{line}\n"));
+                    if !new_has_nl && cur_new == last_new_line {
+                        out.push_str("\\ No newline at end of file\n");
                     }
                 }
             }
@@ -142,7 +162,7 @@ pub fn format_updated_hunks(
     changed_spans: &[(u32, u32)],
 ) -> (String, BTreeSet<u32>) {
     let lines = split_addressable_file_lines(new_lf);
-    let total = lines.len() as u32;
+    let total = u32::try_from(lines.len()).unwrap_or(u32::MAX);
     let mut shown = BTreeSet::new();
 
     if total == 0 {
@@ -150,15 +170,15 @@ pub fn format_updated_hunks(
     }
 
     if changed_spans.is_empty() {
-        for l in 1..=total.min(20) {
-            shown.insert(l);
+        for line_no in 1..=total.min(20) {
+            shown.insert(line_no);
         }
     } else {
         for &(start, end) in changed_spans {
             let lo = start.saturating_sub(2).max(1);
             let hi = end.saturating_add(2).min(total);
-            for l in lo..=hi {
-                shown.insert(l);
+            for line_no in lo..=hi {
+                shown.insert(line_no);
             }
         }
     }
@@ -166,20 +186,20 @@ pub fn format_updated_hunks(
     let mut out = format_hashline_header(path, new_tag);
     let mut prev: Option<u32> = None;
     for &line_no in &shown {
-        if let Some(p) = prev {
-            if line_no > p + 1 {
-                let _ = write!(out, "\n…");
+        if let Some(prev_no) = prev {
+            if line_no > prev_no + 1 {
+                out.push_str("\n…");
             }
         } else if line_no > 1 {
-            let _ = write!(out, "\n…");
+            out.push_str("\n…");
         }
-        let text = lines[(line_no - 1) as usize];
-        let _ = write!(out, "\n{line_no}:{text}");
+        let text = lines.get((line_no - 1) as usize).copied().unwrap_or("");
+        push_fmt(&mut out, format_args!("\n{line_no}:{text}"));
         prev = Some(line_no);
     }
     if let Some(last) = prev {
         if last < total {
-            let _ = write!(out, "\n…");
+            out.push_str("\n…");
         }
     }
 
@@ -187,61 +207,74 @@ pub fn format_updated_hunks(
 }
 
 fn compute_diff_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
-    let mut prefix = 0usize;
-    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < (old.len() - prefix)
-        && suffix < (new.len() - prefix)
-        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
+    let prefix = old
+        .iter()
+        .zip(new.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let old_rem = old.get(prefix..).unwrap_or(&[]);
+    let new_rem = new.get(prefix..).unwrap_or(&[]);
+    let suffix = old_rem
+        .iter()
+        .rev()
+        .zip(new_rem.iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
 
-    let old_mid = &old[prefix..old.len() - suffix];
-    let new_mid = &new[prefix..new.len() - suffix];
+    let old_mid = old_rem
+        .get(..old_rem.len().saturating_sub(suffix))
+        .unwrap_or(&[]);
+    let new_mid = new_rem
+        .get(..new_rem.len().saturating_sub(suffix))
+        .unwrap_or(&[]);
 
     let mut ops = Vec::with_capacity(old.len() + new.len());
-    for &line in &old[..prefix] {
+    for &line in old.get(..prefix).unwrap_or(&[]) {
         ops.push(DiffOp::Equal(line));
     }
 
     if old_mid.len().saturating_mul(new_mid.len()) <= MAX_LCS_CELLS {
-        let m = old_mid.len();
-        let n = new_mid.len();
-        let cols = n + 1;
-        let mut dp = vec![0u32; (m + 1) * cols];
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
-                    dp[(i + 1) * cols + (j + 1)] + 1
+        let old_len = old_mid.len();
+        let new_len = new_mid.len();
+        let cols = new_len + 1;
+        let mut dp = vec![0u32; (old_len + 1) * cols];
+        for row in (0..old_len).rev() {
+            for col in (0..new_len).rev() {
+                let val = if old_mid.get(row) == new_mid.get(col) {
+                    dp.get((row + 1) * cols + (col + 1)).copied().unwrap_or(0) + 1
                 } else {
-                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                    let down = dp.get((row + 1) * cols + col).copied().unwrap_or(0);
+                    let right = dp.get(row * cols + (col + 1)).copied().unwrap_or(0);
+                    down.max(right)
                 };
+                if let Some(slot) = dp.get_mut(row * cols + col) {
+                    *slot = val;
+                }
             }
         }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if old_mid[i] == new_mid[j] {
-                ops.push(DiffOp::Equal(old_mid[i]));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                ops.push(DiffOp::Delete(old_mid[i]));
-                i += 1;
+        let (mut row, mut col) = (0usize, 0usize);
+        while let (Some(&old_line), Some(&new_line)) = (old_mid.get(row), new_mid.get(col)) {
+            if old_line == new_line {
+                ops.push(DiffOp::Equal(old_line));
+                row += 1;
+                col += 1;
             } else {
-                ops.push(DiffOp::Insert(new_mid[j]));
-                j += 1;
+                let down = dp.get((row + 1) * cols + col).copied().unwrap_or(0);
+                let right = dp.get(row * cols + (col + 1)).copied().unwrap_or(0);
+                if down >= right {
+                    ops.push(DiffOp::Delete(old_line));
+                    row += 1;
+                } else {
+                    ops.push(DiffOp::Insert(new_line));
+                    col += 1;
+                }
             }
         }
-        while i < m {
-            ops.push(DiffOp::Delete(old_mid[i]));
-            i += 1;
+        for &line in old_mid.get(row..).unwrap_or(&[]) {
+            ops.push(DiffOp::Delete(line));
         }
-        while j < n {
-            ops.push(DiffOp::Insert(new_mid[j]));
-            j += 1;
+        for &line in new_mid.get(col..).unwrap_or(&[]) {
+            ops.push(DiffOp::Insert(line));
         }
     } else {
         for &line in old_mid {
@@ -252,7 +285,7 @@ fn compute_diff_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
         }
     }
 
-    for &line in &old[old.len() - suffix..] {
+    for &line in old.get(old.len().saturating_sub(suffix)..).unwrap_or(&[]) {
         ops.push(DiffOp::Equal(line));
     }
     ops

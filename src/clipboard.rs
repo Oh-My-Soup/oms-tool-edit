@@ -1,8 +1,10 @@
 //! Transactional clipboard register resolution for `CUT` and `PUT ... @register`.
 
-use crate::error::{EditError, Rejection};
-use crate::store::Clipboard;
-use crate::types::{Anchor, Cursor, Edit, PasteTarget};
+use crate::{
+    error::{EditError, Rejection},
+    store::Clipboard,
+    types::{Anchor, Cursor, Edit, PasteTarget},
+};
 
 /// Resolve all `Edit::Cut` and `Edit::Paste` operations against addressable `lines` and
 /// `clipboard`, returning strictly concrete `Edit::Insert` and `Edit::Delete` operations.
@@ -34,11 +36,17 @@ pub fn resolve_clipboard_edits(
                     ));
                 }
 
-                let captured: Vec<String> =
-                    lines[(start.line - 1) as usize..=(end.line - 1) as usize]
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect();
+                let Some(slice) = lines.get((start.line - 1) as usize..=(end.line - 1) as usize)
+                else {
+                    return Err(EditError::rejected(
+                        Rejection::OutOfRange,
+                        format!(
+                            "CUT {}.={} is out of range (file has {addressable_count} lines).",
+                            start.line, end.line
+                        ),
+                    ));
+                };
+                let captured: Vec<String> = slice.iter().map(|line| (*line).to_owned()).collect();
 
                 if let Some(name) = register {
                     clipboard.named.insert(name.clone(), captured);
@@ -68,8 +76,8 @@ pub fn resolve_clipboard_edits(
                 }
             }
             Edit::Paste { at, register } => {
-                let pasted = match register {
-                    Some(name) => clipboard.named.get(name).cloned().ok_or_else(|| {
+                let pasted = if let Some(name) = register {
+                    clipboard.named.get(name).cloned().ok_or_else(|| {
                         let available = if clipboard.named.is_empty() {
                             "none".to_owned()
                         } else {
@@ -77,7 +85,7 @@ pub fn resolve_clipboard_edits(
                                 clipboard.named.keys().map(String::as_str).collect();
                             keys.sort_unstable();
                             keys.iter()
-                                .map(|k| format!("@{k}"))
+                                .map(|key| format!("@{key}"))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         };
@@ -87,17 +95,16 @@ pub fn resolve_clipboard_edits(
                                 "Unknown clipboard register `@{name}`. Available named registers: {available}."
                             ),
                         )
-                    })?,
-                    None => {
-                        let Some(anon) = clipboard.lines.clone() else {
-                            return Err(EditError::rejected(
-                                Rejection::Clipboard,
-                                "Anonymous register paste has no prior `CUT` in this patch batch. Issue `CUT N.=M` first or paste a named `@register`.",
-                            ));
-                        };
-                        clipboard.pending_anon_cuts.clear();
-                        anon
-                    }
+                    })?
+                } else {
+                    let Some(anon) = clipboard.lines.clone() else {
+                        return Err(EditError::rejected(
+                            Rejection::Clipboard,
+                            "Anonymous register paste has no prior `CUT` in this patch batch. Issue `CUT N.=M` first or paste a named `@register`.",
+                        ));
+                    };
+                    clipboard.pending_anon_cuts.clear();
+                    anon
                 };
 
                 match at {

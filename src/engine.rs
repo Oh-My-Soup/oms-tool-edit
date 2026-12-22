@@ -2,19 +2,15 @@
 //! dependency-ordered moves & swap-cycle handling, pre-commit size validation,
 //! compensating rollback on commit failure, and deferred store/clipboard publication.
 
-use crate::apply::{apply_edits_detailed, split_content_and_trailing_nl};
-use crate::block::resolve_block_edits;
-use crate::clipboard::resolve_clipboard_edits;
-use crate::diff::{format_updated_hunks, unified_diff};
-use crate::error::{EditError, Rejection};
-use crate::hash::{file_hash, format_hashline_header, payload_hash, split_addressable_file_lines};
-use crate::input::{parse_patch, PatchSection, SectionTag};
-use crate::parser::validate_section_invariants;
-use crate::store::{EditStore, NOOP_HARD_LIMIT};
-use crate::text::{
-    normalize_to_lf_with_map, restore_lines_preserving_endings, strip_bom, LineEndingMap,
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use crate::types::{BlockResolution, Cursor, Edit, FileOp, PasteTarget};
+
 use async_trait::async_trait;
 use oms_contracts::{
     CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
@@ -23,10 +19,20 @@ use oms_sdk::{
     HostCapProxy, HostFsReadRequest, HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest,
     SdkError,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+
+use crate::{
+    apply::{apply_edits_detailed, split_content_and_trailing_nl},
+    block::resolve_block_edits,
+    clipboard::resolve_clipboard_edits,
+    diff::{format_updated_hunks, unified_diff},
+    error::{EditError, Rejection},
+    hash::{file_hash, format_hashline_header, payload_hash, split_addressable_file_lines},
+    input::{PatchSection, SectionTag, parse_patch},
+    parser::validate_section_invariants,
+    store::{EditStore, NOOP_HARD_LIMIT},
+    text::{LineEndingMap, normalize_to_lf_with_map, restore_lines_preserving_endings, strip_bom},
+    types::{BlockResolution, Cursor, Edit, FileOp, PasteTarget},
+};
 
 /// Maximum single file size read or written by the hashline edit engine (4 MiB).
 pub const MAX_EDIT_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -38,6 +44,18 @@ const READ_CHUNK_BYTES: u32 = 512 * 1024;
 const SEEN_LINE_REVEAL_CAP: usize = 40;
 
 static SWAP_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn usize_to_u32(val: usize) -> u32 {
+    u32::try_from(val).unwrap_or(u32::MAX)
+}
+
+fn push_fmt(out: &mut String, args: std::fmt::Arguments<'_>) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "fmt::Write for String is infallible"
+    )]
+    let _ = out.write_fmt(args);
+}
 
 /// Backend error distinguishing hard host security/fencing errors from semantic edit failures.
 #[derive(Debug)]
@@ -139,7 +157,7 @@ impl FileBackend for BrokerFileBackend {
                 .await
                 .map_err(Self::map_sdk_err)?;
 
-            if resp.total_size as usize > self.max_file_bytes {
+            if resp.total_size > self.max_file_bytes as u64 {
                 return Err(BackendError::Io(format!(
                     "File `{}` ({} bytes) exceeds maximum editable size ({} bytes).",
                     path.as_str(),
@@ -393,7 +411,7 @@ pub async fn apply_patch_transactional(
                             )
                             .into());
                         }
-                        Err(PatchExecError::Edit(e)) if e.kind == Rejection::FileNotFound => {}
+                        Err(PatchExecError::Edit(err)) if err.kind == Rejection::FileNotFound => {}
                         Err(other) => return Err(other),
                     }
                     FileAccumulator {
@@ -423,7 +441,7 @@ pub async fn apply_patch_transactional(
                     }
                     let prior_seen = store
                         .by_hash(rel.as_str(), &loaded.tag)
-                        .and_then(|s| s.seen_lines);
+                        .and_then(|snap| snap.seen_lines);
                     FileAccumulator {
                         rel: rel.clone(),
                         is_new: false,
@@ -441,7 +459,9 @@ pub async fn apply_patch_transactional(
             accumulators.insert(key.clone(), acc);
         }
 
-        let acc = accumulators.get_mut(&key).expect("accumulator inserted");
+        let Some(acc) = accumulators.get_mut(&key) else {
+            return Err(EditError::apply("internal error: missing staged file accumulator").into());
+        };
         if acc.is_new && !body.file_ops.is_empty() {
             return Err(EditError::parse(format!(
                 "`[{}#NEW]` cannot be combined with `REM` or `MV`.",
@@ -477,14 +497,15 @@ pub async fn apply_patch_transactional(
         if body
             .edits
             .iter()
-            .any(|e| !matches!(e, Edit::Cut { .. } | Edit::CutBlock { .. }))
+            .any(|edit| !matches!(edit, Edit::Cut { .. } | Edit::CutBlock { .. }))
         {
             acc.has_non_cut_edit = true;
         }
         // Resolve `*` structural blocks and clipboard `CUT`/`PUT @reg` in exact authored order!
         let (block_resolved, resolutions) = resolve_block_edits(rel.as_str(), lf_ref, &body.edits)?;
         let (content_lines, _) = split_content_and_trailing_nl(lf_ref);
-        let concrete = resolve_clipboard_edits(&block_resolved, &content_lines, &mut batch_clipboard)?;
+        let concrete =
+            resolve_clipboard_edits(&block_resolved, &content_lines, &mut batch_clipboard)?;
 
         acc.concrete_edits.extend(concrete);
         acc.file_ops.extend(body.file_ops);
@@ -498,7 +519,9 @@ pub async fn apply_patch_transactional(
     let mut claimed_destinations: HashSet<String> = HashSet::new();
 
     for key in &file_order {
-        let acc = accumulators.get(key).expect("key exists");
+        let Some(acc) = accumulators.get(key) else {
+            continue;
+        };
         if acc.file_ops.iter().any(|op| matches!(op, FileOp::Remove)) && acc.has_non_cut_edit {
             return Err(EditError::parse(format!(
                 "Cannot combine `REM` with `PUT` edits for `{}` (only `CUT` before `REM` is permitted).",
@@ -554,7 +577,9 @@ pub async fn apply_patch_transactional(
 
     let mut staged: Vec<StagedAction> = Vec::with_capacity(file_order.len());
     for key in file_order {
-        let acc = accumulators.remove(&key).expect("key exists");
+        let Some(acc) = accumulators.remove(&key) else {
+            continue;
+        };
         if acc.is_new {
             let detailed = apply_edits_detailed("", &acc.concrete_edits, None)?;
             let mut warnings = acc.warnings;
@@ -581,7 +606,11 @@ pub async fn apply_patch_transactional(
             continue;
         }
 
-        let loaded = acc.loaded.expect("existing file must be loaded");
+        let Some(loaded) = acc.loaded else {
+            return Err(
+                EditError::apply("internal error: existing file missing loaded snapshot").into(),
+            );
+        };
         let detailed = apply_edits_detailed(&loaded.lf_text, &acc.concrete_edits, None)?;
         let mut warnings = acc.warnings;
         warnings.extend(detailed.apply.warnings);
@@ -610,12 +639,9 @@ pub async fn apply_patch_transactional(
                 let content_changed = final_bytes != loaded.raw_bytes;
 
                 if same_path && !content_changed {
-                    return Err(record_and_reject_noop(
-                        acc.rel.as_str(),
-                        patch_payload_key,
-                        store,
-                    )
-                    .into());
+                    return Err(
+                        record_and_reject_noop(acc.rel.as_str(), patch_payload_key, store).into(),
+                    );
                 }
 
                 if !same_path && !vacated_sources.contains(dest_rel.as_str()) {
@@ -635,8 +661,8 @@ pub async fn apply_patch_transactional(
                         Err(BackendError::Security(sdk)) => {
                             return Err(PatchExecError::Security(sdk));
                         }
-                        Err(BackendError::AlreadyExists(m) | BackendError::Io(m)) => {
-                            return Err(EditError::io(m).into());
+                        Err(BackendError::AlreadyExists(msg) | BackendError::Io(msg)) => {
+                            return Err(EditError::io(msg).into());
                         }
                     }
                 }
@@ -687,12 +713,9 @@ pub async fn apply_patch_transactional(
                 );
                 let final_bytes = restored.into_bytes();
                 if final_bytes == loaded.raw_bytes {
-                    return Err(record_and_reject_noop(
-                        acc.rel.as_str(),
-                        patch_payload_key,
-                        store,
-                    )
-                    .into());
+                    return Err(
+                        record_and_reject_noop(acc.rel.as_str(), patch_payload_key, store).into(),
+                    );
                 }
 
                 validate_staged_size(acc.rel.as_str(), final_bytes.len())?;
@@ -753,17 +776,14 @@ pub async fn apply_patch_transactional(
 
         // 2.1 Execute removals first (frees paths that later moves/creates may target).
         for idx in remove_indices {
-            if let StagedAction::Remove {
+            if let Some(StagedAction::Remove {
                 path,
                 old_tag,
                 original_bytes,
                 warnings,
-            } = &staged[idx]
+            }) = staged.get(idx)
             {
-                backend
-                    .remove_file(path)
-                    .await
-                    .map_err(map_backend_error)?;
+                backend.remove_file(path).await.map_err(map_backend_error)?;
                 rollback_stack.push(RollbackOp::Write(path.clone(), original_bytes.clone()));
                 pending_store_updates.push(StoreUpdate::RemovePath(path.as_str().to_owned()));
 
@@ -800,7 +820,7 @@ pub async fn apply_patch_transactional(
                     staged_idx,
                     current_source,
                 } => {
-                    if let StagedAction::ModifyAndMove {
+                    if let Some(StagedAction::ModifyAndMove {
                         from_path,
                         to_path,
                         old_tag,
@@ -814,7 +834,7 @@ pub async fn apply_patch_transactional(
                         prior_seen,
                         block_resolutions,
                         warnings,
-                    } = &staged[staged_idx]
+                    }) = staged.get(staged_idx)
                     {
                         let same_path = current_source.as_str() == to_path.as_str();
                         if !same_path {
@@ -839,14 +859,9 @@ pub async fn apply_patch_transactional(
                             pending_store_updates
                                 .push(StoreUpdate::RemovePath(from_path.as_str().to_owned()));
                         }
-                        let (hunks, shown) = format_updated_hunks(
-                            to_path.as_str(),
-                            new_tag,
-                            new_lf,
-                            changed_spans,
-                        );
-                        let updated_seen =
-                            carry_seen_lines(prior_seen.as_deref(), &shown, new_lf);
+                        let (hunks, shown) =
+                            format_updated_hunks(to_path.as_str(), new_tag, new_lf, changed_spans);
+                        let updated_seen = carry_seen_lines(prior_seen.as_deref(), &shown, new_lf);
                         pending_store_updates.push(StoreUpdate::RecordSnapshot {
                             path: to_path.as_str().to_owned(),
                             lf_text: new_lf.clone(),
@@ -875,8 +890,8 @@ pub async fn apply_patch_transactional(
 
         // 2.3 Execute in-place writes and new-file creations.
         for idx in write_or_create_indices {
-            match &staged[idx] {
-                StagedAction::WriteExisting {
+            match staged.get(idx) {
+                Some(StagedAction::WriteExisting {
                     path,
                     old_tag,
                     original_bytes,
@@ -888,7 +903,7 @@ pub async fn apply_patch_transactional(
                     prior_seen,
                     block_resolutions,
                     warnings,
-                } => {
+                }) => {
                     backend
                         .write_file(path, final_bytes.clone(), false, true)
                         .await
@@ -920,7 +935,7 @@ pub async fn apply_patch_transactional(
                         },
                     ));
                 }
-                StagedAction::CreateNew {
+                Some(StagedAction::CreateNew {
                     path,
                     final_bytes,
                     canonical_lf,
@@ -928,7 +943,7 @@ pub async fn apply_patch_transactional(
                     diff,
                     changed_spans,
                     warnings,
-                } => {
+                }) => {
                     backend
                         .write_file(path, final_bytes.clone(), true, false)
                         .await
@@ -937,7 +952,7 @@ pub async fn apply_patch_transactional(
 
                     let (hunks, shown) =
                         format_updated_hunks(path.as_str(), new_tag, canonical_lf, changed_spans);
-                    let line_count = split_addressable_file_lines(canonical_lf).len() as u32;
+                    let line_count = usize_to_u32(split_addressable_file_lines(canonical_lf).len());
                     let mut seen: BTreeSet<u32> = (1..=line_count).collect();
                     seen.extend(shown);
                     pending_store_updates.push(StoreUpdate::RecordSnapshot {
@@ -994,22 +1009,25 @@ pub async fn apply_patch_transactional(
     for update in pending_store_updates {
         match update {
             StoreUpdate::RecordSnapshot {
-                path,
+                path: snapshot_path,
                 lf_text,
                 seen,
             } => {
-                store.record_snapshot(&path, &lf_text, seen);
-                store.clear_noop(&path);
+                store.record_snapshot(&snapshot_path, &lf_text, seen);
+                store.clear_noop(&snapshot_path);
             }
-            StoreUpdate::RemovePath(path) => {
-                store.remove_path(&path);
+            StoreUpdate::RemovePath(removed_path) => {
+                store.remove_path(&removed_path);
             }
         }
     }
     store.commit_clipboard(&batch_clipboard);
 
     indexed_outcomes.sort_by_key(|(idx, _)| *idx);
-    let outcomes: Vec<FileOutcome> = indexed_outcomes.into_iter().map(|(_, o)| o).collect();
+    let outcomes: Vec<FileOutcome> = indexed_outcomes
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect();
     let rendered_summary = render_patch_summary(&outcomes);
 
     Ok(PatchOutcome {
@@ -1025,20 +1043,26 @@ async fn unwind_rollback_stack(
     let mut errors = Vec::new();
     while let Some(op) = stack.pop() {
         let res = match op {
-            RollbackOp::Remove(ref p) => backend
-                .remove_file(p)
+            RollbackOp::Remove(ref target_path) => {
+                backend.remove_file(target_path).await.map_err(|err| {
+                    format!("rollback remove `{}` failed: {err:?}", target_path.as_str())
+                })
+            }
+            RollbackOp::Write(ref target_path, bytes) => backend
+                .write_file(target_path, bytes, true, true)
                 .await
-                .map_err(|e| format!("rollback remove `{}` failed: {e:?}", p.as_str())),
-            RollbackOp::Write(ref p, bytes) => backend
-                .write_file(p, bytes, true, true)
-                .await
-                .map_err(|e| format!("rollback restore `{}` failed: {e:?}", p.as_str())),
+                .map_err(|err| {
+                    format!(
+                        "rollback restore `{}` failed: {err:?}",
+                        target_path.as_str()
+                    )
+                }),
             RollbackOp::Rename(ref from, ref to) => backend
                 .rename_file(from, to, true, false)
                 .await
-                .map_err(|e| {
+                .map_err(|err| {
                     format!(
-                        "rollback rename `{}` -> `{}` failed: {e:?}",
+                        "rollback rename `{}` -> `{}` failed: {err:?}",
                         from.as_str(),
                         to.as_str()
                     )
@@ -1072,9 +1096,9 @@ fn plan_move_schedule(
     let mut steps = Vec::new();
 
     for &idx in move_indices {
-        if let StagedAction::ModifyAndMove {
+        if let Some(StagedAction::ModifyAndMove {
             from_path, to_path, ..
-        } = &staged[idx]
+        }) = staged.get(idx)
         {
             if from_path.as_str() == to_path.as_str() {
                 steps.push(MoveStep::Execute {
@@ -1109,7 +1133,9 @@ fn plan_move_schedule(
 
         // Every remaining move's destination is occupied by another remaining move -> cycle!
         // Break the cycle cleanly by parking the first remaining move's source at a sibling temp path.
-        let (_, ref mut src_to_park, _) = remaining[0];
+        let Some((_, src_to_park, _)) = remaining.first_mut() else {
+            break;
+        };
         let orig_src = src_to_park.clone();
         let temp_path = allocate_swap_temp_path(&orig_src)?;
         steps.push(MoveStep::Park {
@@ -1125,12 +1151,15 @@ fn plan_move_schedule(
 fn allocate_swap_temp_path(src: &RelativeResourcePath) -> Result<RelativeResourcePath, EditError> {
     let pid = std::process::id();
     let seq = SWAP_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    // Must NOT start with `.oms-` (reserved host metadata prefix in `oms-platform-fs-safe`).
     let raw = match src.as_str().rsplit_once('/') {
-        Some((dir, _)) => format!("{dir}/.oms-mv-swap-{pid}-{seq}.tmp"),
-        None => format!(".oms-mv-swap-{pid}-{seq}.tmp"),
+        Some((dir, _)) => format!("{dir}/.hashline-swap-{pid}-{seq}.tmp"),
+        None => format!(".hashline-swap-{pid}-{seq}.tmp"),
     };
-    RelativeResourcePath::parse(&raw).map_err(|e| {
-        EditError::apply(format!("failed allocating swap staging path `{raw}`: {e}"))
+    RelativeResourcePath::parse(&raw).map_err(|err| {
+        EditError::apply(format!(
+            "failed allocating swap staging path `{raw}`: {err}"
+        ))
     })
 }
 
@@ -1147,10 +1176,10 @@ fn validate_staged_size(path: &str, bytes: usize) -> Result<(), EditError> {
 }
 
 fn parse_non_root_rel(raw: &str) -> Result<RelativeResourcePath, EditError> {
-    let rel = RelativeResourcePath::parse(raw).map_err(|e| {
+    let rel = RelativeResourcePath::parse(raw).map_err(|err| {
         EditError::rejected(
             Rejection::InvalidInput,
-            format!("Invalid relative file path `{raw}`: {e}"),
+            format!("Invalid relative file path `{raw}`: {err}"),
         )
     })?;
     if rel.is_root() {
@@ -1263,44 +1292,34 @@ fn check_seen_lines_provenance(
     store: &EditStore,
 ) -> Result<(), EditError> {
     let lines = split_addressable_file_lines(lf_text);
-    let total = lines.len() as u32;
+    let total = usize_to_u32(lines.len());
     let mut targeted = BTreeSet::new();
 
     for edit in edits {
         match edit {
             Edit::Delete { anchor, .. }
             | Edit::Block { anchor, .. }
-            | Edit::CutBlock { anchor, .. } => {
-                if anchor.line >= 1 && anchor.line <= total {
-                    targeted.insert(anchor.line);
-                }
-            }
-            Edit::Insert {
+            | Edit::CutBlock { anchor, .. }
+            | Edit::Insert {
                 cursor: Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor),
                 ..
-            } => {
-                if anchor.line >= 1 && anchor.line <= total {
-                    targeted.insert(anchor.line);
-                }
+            }
+            | Edit::Paste {
+                at:
+                    PasteTarget::Gap {
+                        cursor: Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor),
+                    },
+                ..
+            } if anchor.line >= 1 && anchor.line <= total => {
+                targeted.insert(anchor.line);
             }
             Edit::Cut { start, end, .. }
             | Edit::Paste {
                 at: PasteTarget::Span { start, end },
                 ..
             } => {
-                for l in start.line.max(1)..=end.line.min(total) {
-                    targeted.insert(l);
-                }
-            }
-            Edit::Paste {
-                at:
-                    PasteTarget::Gap {
-                        cursor: Cursor::BeforeAnchor(anchor) | Cursor::AfterAnchor(anchor),
-                    },
-                ..
-            } => {
-                if anchor.line >= 1 && anchor.line <= total {
-                    targeted.insert(anchor.line);
+                for line_no in start.line.max(1)..=end.line.min(total) {
+                    targeted.insert(line_no);
                 }
             }
             _ => {}
@@ -1309,7 +1328,7 @@ fn check_seen_lines_provenance(
 
     let unseen: Vec<u32> = targeted
         .into_iter()
-        .filter(|l| !seen.contains(l))
+        .filter(|line_no| !seen.contains(line_no))
         .collect();
 
     if unseen.is_empty() {
@@ -1317,9 +1336,9 @@ fn check_seen_lines_provenance(
     }
 
     let mut reveal_set = BTreeSet::new();
-    for &l in unseen.iter().take(SEEN_LINE_REVEAL_CAP) {
-        let lo = l.saturating_sub(1).max(1);
-        let hi = l.saturating_add(1).min(total);
+    for &line_no in unseen.iter().take(SEEN_LINE_REVEAL_CAP) {
+        let lo = line_no.saturating_sub(1).max(1);
+        let hi = line_no.saturating_add(1).min(total);
         for ctx_l in lo..=hi {
             reveal_set.insert(ctx_l);
         }
@@ -1333,14 +1352,15 @@ fn check_seen_lines_provenance(
         format_hashline_header(path, actual_tag),
     );
     let mut prev: Option<u32> = None;
-    for &l in &reveal_set {
-        if let Some(p) = prev {
-            if l > p + 1 {
+    for &line_no in &reveal_set {
+        if let Some(prev_no) = prev {
+            if line_no > prev_no + 1 {
                 msg.push_str("\n…");
             }
         }
-        let _ = write!(msg, "\n{l}:{}", lines[(l - 1) as usize]);
-        prev = Some(l);
+        let text = lines.get((line_no - 1) as usize).copied().unwrap_or("");
+        push_fmt(&mut msg, format_args!("\n{line_no}:{text}"));
+        prev = Some(line_no);
     }
 
     Err(EditError::rejected(Rejection::UnseenLines, msg))
@@ -1355,34 +1375,40 @@ fn build_tag_mismatch_error(
     store: &EditStore,
 ) -> EditError {
     let current_lines = split_addressable_file_lines(current_lf);
-    let total = current_lines.len() as u32;
+    let total = usize_to_u32(current_lines.len());
     let authored_anchors = section.collect_anchor_lines();
 
     let previous = store.by_hash(path, expected_tag);
     let other_paths: Vec<String> = store
         .paths_with_hash(expected_tag)
         .into_iter()
-        .filter(|p| p != path)
+        .filter(|other| other != path)
         .collect();
     let recognized_stale =
         previous.is_some() || (other_paths.is_empty() && store.issued_hash(path, expected_tag));
 
     let mut msg = String::new();
     if !other_paths.is_empty() && previous.is_none() {
-        let _ = writeln!(
-            msg,
-            "Hashline tag mismatch for `{path}`: expected `#{expected_tag}`, actual `#{actual_tag}`. Note: tag `#{expected_tag}` was issued for `{}` — check whether you pasted a tag from another file.",
-            other_paths.join("`, `")
+        push_fmt(
+            &mut msg,
+            format_args!(
+                "Hashline tag mismatch for `{path}`: expected `#{expected_tag}`, actual `#{actual_tag}`. Note: tag `#{expected_tag}` was issued for `{}` — check whether you pasted a tag from another file.\n",
+                other_paths.join("`, `")
+            ),
         );
     } else if recognized_stale {
-        let _ = writeln!(
-            msg,
-            "Stale hashline tag for `{path}`: `#{expected_tag}` is outdated; current tag is `#{actual_tag}`."
+        push_fmt(
+            &mut msg,
+            format_args!(
+                "Stale hashline tag for `{path}`: `#{expected_tag}` is outdated; current tag is `#{actual_tag}`.\n"
+            ),
         );
     } else {
-        let _ = writeln!(
-            msg,
-            "Unknown hashline tag for `{path}`: expected `#{expected_tag}`, actual `#{actual_tag}`. Re-read `{path}` or use the updated lines below."
+        push_fmt(
+            &mut msg,
+            format_args!(
+                "Unknown hashline tag for `{path}`: expected `#{expected_tag}`, actual `#{actual_tag}`. Re-read `{path}` or use the updated lines below.\n"
+            ),
         );
     }
 
@@ -1393,13 +1419,18 @@ fn build_tag_mismatch_error(
             if let Some(&old_line) = old_lines.get(old_no.saturating_sub(1) as usize) {
                 if let Some(new_no) = find_nearest_line(&current_lines, old_line, old_no) {
                     if new_no != old_no {
-                        let _ = writeln!(msg, "  anchor line {old_no} moved -> line {new_no}");
+                        push_fmt(
+                            &mut msg,
+                            format_args!("  anchor line {old_no} moved -> line {new_no}\n"),
+                        );
                     }
                     context_anchors.push(new_no);
                 } else {
-                    let _ = writeln!(
-                        msg,
-                        "  anchor line {old_no} was modified or removed in the current file"
+                    push_fmt(
+                        &mut msg,
+                        format_args!(
+                            "  anchor line {old_no} was modified or removed in the current file\n"
+                        ),
                     );
                     if old_no <= total {
                         context_anchors.push(old_no);
@@ -1408,9 +1439,9 @@ fn build_tag_mismatch_error(
             }
         }
     } else {
-        for &a in &authored_anchors {
-            if a >= 1 && a <= total {
-                context_anchors.push(a);
+        for &anchor_no in &authored_anchors {
+            if anchor_no >= 1 && anchor_no <= total {
+                context_anchors.push(anchor_no);
             }
         }
     }
@@ -1422,26 +1453,34 @@ fn build_tag_mismatch_error(
     context_anchors.dedup();
 
     let mut display_lines = BTreeSet::new();
-    for &a in &context_anchors {
-        let lo = a.saturating_sub(2).max(1);
-        let hi = a.saturating_add(2).min(total);
-        for l in lo..=hi {
-            display_lines.insert(l);
+    for &anchor_no in &context_anchors {
+        let lo = anchor_no.saturating_sub(2).max(1);
+        let hi = anchor_no.saturating_add(2).min(total);
+        for line_no in lo..=hi {
+            display_lines.insert(line_no);
         }
     }
     store.record_snapshot(path, current_lf, Some(display_lines.clone()));
 
-    let _ = write!(msg, "{}", format_hashline_header(path, actual_tag));
+    msg.push_str(&format_hashline_header(path, actual_tag));
     let mut prev: Option<u32> = None;
-    for &l in &display_lines {
-        if let Some(p) = prev {
-            if l > p + 1 {
+    for &line_no in &display_lines {
+        if let Some(prev_no) = prev {
+            if line_no > prev_no + 1 {
                 msg.push_str("\n…");
             }
         }
-        let marker = if context_anchors.contains(&l) { "*" } else { " " };
-        let _ = write!(msg, "\n{marker}{l}:{}", current_lines[(l - 1) as usize]);
-        prev = Some(l);
+        let marker = if context_anchors.contains(&line_no) {
+            "*"
+        } else {
+            " "
+        };
+        let text = current_lines
+            .get((line_no - 1) as usize)
+            .copied()
+            .unwrap_or("");
+        push_fmt(&mut msg, format_args!("\n{marker}{line_no}:{text}"));
+        prev = Some(line_no);
     }
 
     EditError::rejected(Rejection::TagMismatch, msg)
@@ -1454,7 +1493,7 @@ fn find_nearest_line(current_lines: &[&str], needle: &str, old_line_1based: u32)
         if line == needle {
             let dist = idx.abs_diff(old_idx);
             if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                best = Some((dist, (idx + 1) as u32));
+                best = Some((dist, usize_to_u32(idx + 1)));
             }
         }
     }
@@ -1466,15 +1505,16 @@ fn carry_seen_lines(
     newly_shown: &BTreeSet<u32>,
     new_lf: &str,
 ) -> Option<BTreeSet<u32>> {
-    let total = split_addressable_file_lines(new_lf).len() as u32;
-    match prior_seen {
-        Some(prev) => {
-            let mut merged: BTreeSet<u32> = prev.iter().copied().filter(|&l| l <= total).collect();
-            merged.extend(newly_shown.iter().copied());
-            Some(merged)
-        }
-        None => None,
-    }
+    let total = usize_to_u32(split_addressable_file_lines(new_lf).len());
+    prior_seen.map(|prev| {
+        let mut merged: BTreeSet<u32> = prev
+            .iter()
+            .copied()
+            .filter(|&line_no| line_no <= total)
+            .collect();
+        merged.extend(newly_shown.iter().copied());
+        merged
+    })
 }
 
 fn render_patch_summary(outcomes: &[FileOutcome]) -> String {
@@ -1484,44 +1524,52 @@ fn render_patch_summary(outcomes: &[FileOutcome]) -> String {
             out.push('\n');
         }
         if file.removed {
-            let _ = writeln!(out, "Removed `{}`.", file.path);
+            push_fmt(&mut out, format_args!("Removed `{}`.\n", file.path));
         } else if let Some(ref from) = file.moved_from {
             let tag = file.new_tag.as_deref().unwrap_or("????");
-            let _ = writeln!(
-                out,
-                "Moved `{from}` -> `{}` ({}).",
-                file.path,
-                format_hashline_header(&file.path, tag)
+            push_fmt(
+                &mut out,
+                format_args!(
+                    "Moved `{from}` -> `{}` ({}).\n",
+                    file.path,
+                    format_hashline_header(&file.path, tag)
+                ),
             );
         } else if file.created {
             let tag = file.new_tag.as_deref().unwrap_or("????");
-            let _ = writeln!(
-                out,
-                "Created `{}` ({}).",
-                file.path,
-                format_hashline_header(&file.path, tag)
+            push_fmt(
+                &mut out,
+                format_args!(
+                    "Created `{}` ({}).\n",
+                    file.path,
+                    format_hashline_header(&file.path, tag)
+                ),
             );
         } else {
             let tag = file.new_tag.as_deref().unwrap_or("????");
-            let _ = writeln!(
-                out,
-                "Updated `{}` ({}).",
-                file.path,
-                format_hashline_header(&file.path, tag)
+            push_fmt(
+                &mut out,
+                format_args!(
+                    "Updated `{}` ({}).\n",
+                    file.path,
+                    format_hashline_header(&file.path, tag)
+                ),
             );
         }
 
         if !file.block_resolutions.is_empty() {
             for br in &file.block_resolutions {
-                let _ = writeln!(
-                    out,
-                    "  resolved {}* -> {} lines {}.={}",
-                    br.anchor_line, br.kind, br.start, br.end
+                push_fmt(
+                    &mut out,
+                    format_args!(
+                        "  resolved {}* -> {} lines {}.={}\n",
+                        br.anchor_line, br.kind, br.start, br.end
+                    ),
                 );
             }
         }
         for warn in &file.warnings {
-            let _ = writeln!(out, "  warning: {warn}");
+            push_fmt(&mut out, format_args!("  warning: {warn}\n"));
         }
         if !file.diff.is_empty() {
             out.push_str(&file.diff);

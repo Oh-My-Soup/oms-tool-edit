@@ -72,14 +72,14 @@ impl Default for LineEndingMap {
 #[must_use]
 pub fn detect_line_ending(content: &str) -> LineEnding {
     let bytes = content.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\r' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\r' {
+            if bytes.get(idx + 1) == Some(&b'\n') {
                 return LineEnding::CrLf;
             }
             return LineEnding::Cr;
         }
-        if b == b'\n' {
+        if byte == b'\n' {
             return LineEnding::Lf;
         }
     }
@@ -99,36 +99,42 @@ pub fn normalize_to_lf_with_map(content: &str) -> (String, LineEndingMap) {
     let mut per_line = Vec::new();
     let mut dominant: Option<LineEnding> = None;
     let mut line_start = 0usize;
-    let mut i = 0usize;
+    let mut idx = 0usize;
 
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            lf.push_str(&content[line_start..i]);
-            let ending = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
+    while let Some(&byte) = bytes.get(idx) {
+        if byte == b'\r' {
+            if let Some(seg) = content.get(line_start..idx) {
+                lf.push_str(seg);
+            }
+            let ending = if bytes.get(idx + 1) == Some(&b'\n') {
+                idx += 2;
                 LineEnding::CrLf
             } else {
-                i += 1;
+                idx += 1;
                 LineEnding::Cr
             };
             dominant.get_or_insert(ending);
             per_line.push(Some(ending));
             lf.push('\n');
-            line_start = i;
-        } else if bytes[i] == b'\n' {
-            lf.push_str(&content[line_start..i]);
+            line_start = idx;
+        } else if byte == b'\n' {
+            if let Some(seg) = content.get(line_start..idx) {
+                lf.push_str(seg);
+            }
             dominant.get_or_insert(LineEnding::Lf);
             per_line.push(Some(LineEnding::Lf));
             lf.push('\n');
-            i += 1;
-            line_start = i;
+            idx += 1;
+            line_start = idx;
         } else {
-            i += 1;
+            idx += 1;
         }
     }
 
     let had_trailing_newline = if line_start < bytes.len() {
-        lf.push_str(&content[line_start..]);
+        if let Some(tail) = content.get(line_start..) {
+            lf.push_str(tail);
+        }
         per_line.push(None);
         false
     } else {
@@ -186,9 +192,7 @@ pub fn restore_lines_preserving_endings(
 /// Restore a uniform LF string using a single [`LineEnding`] and optional UTF-8 BOM.
 #[must_use]
 pub fn restore_text(normalized_lf: &str, ending: LineEnding, had_bom: bool) -> String {
-    let mut out = String::with_capacity(
-        normalized_lf.len() + if had_bom { 3 } else { 0 },
-    );
+    let mut out = String::with_capacity(normalized_lf.len() + if had_bom { 3 } else { 0 });
     if had_bom {
         out.push('\u{FEFF}');
     }

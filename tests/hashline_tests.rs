@@ -1,3 +1,7 @@
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::{fs, path::PathBuf, sync::Arc};
+
 use oms_contracts::{
     ArtifactDigest, AuthorizationBinding, BranchId, CapabilitySpec, ContentBlock, ContentDigest,
     ContractSlot, LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, PolicyEpoch,
@@ -5,17 +9,13 @@ use oms_contracts::{
 };
 use oms_sdk::{CancelSignal, ProgressReporter, SdkError, Tool, ToolExecutionContext};
 use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, DEFAULT_MAX_WRITE_BYTES,
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, LiveEpochFence,
 };
 use oms_tool_edit::{
-    file_hash, format_hashline_header, module_manifest_toml, xxh32, EditStore, HashlineEditTool,
-    Xxh32, NOOP_HARD_LIMIT,
+    EditStore, HashlineEditTool, NOOP_HARD_LIMIT, Xxh32, file_hash, format_hashline_header,
+    module_manifest_toml, xxh32,
 };
 use serde_json::json;
-use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
-use std::path::PathBuf;
-use std::sync::Arc;
 
 struct TempWorkspace {
     dir: PathBuf,
@@ -38,14 +38,22 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort temp workspace cleanup in Drop"
+        )]
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-fn make_invocation(patch: &str, root_handle: Option<&str>, fence: &LiveEpochFence) -> ToolInvocation {
+fn make_invocation(
+    patch: &str,
+    root_handle: Option<&str>,
+    fence: &LiveEpochFence,
+) -> ToolInvocation {
     let cur = fence.current();
     let args = match root_handle {
-        Some(h) => json!({ "root_handle": h, "patch": patch }),
+        Some(handle) => json!({ "root_handle": handle, "patch": patch }),
         None => json!({ "patch": patch }),
     };
     ToolInvocation {
@@ -78,6 +86,7 @@ fn make_ctx(broker: Arc<ConfinedFsCapBroker>) -> ToolExecutionContext {
         host_caps: broker,
         progress: ProgressReporter::noop(LogicalCallId::new(1)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     }
 }
 
@@ -105,11 +114,15 @@ fn xxh32_matches_official_reference_vectors_and_streaming() {
     let payload = b"fn main() {\n    println!(\"hello world from oms-next hashline!\");\n}\n";
     let expected = xxh32(payload, 0);
     for chunk_size in [1usize, 3, 7, 15, 16, 17, 31] {
-        let mut h = Xxh32::new(0);
+        let mut hasher = Xxh32::new(0);
         for chunk in payload.chunks(chunk_size) {
-            h.update(chunk);
+            hasher.update(chunk);
         }
-        assert_eq!(h.digest(), expected, "streaming mismatch for chunk_size={chunk_size}");
+        assert_eq!(
+            hasher.digest(),
+            expected,
+            "streaming mismatch for chunk_size={chunk_size}"
+        );
     }
 
     // file_hash ignores trailing spaces, tabs, and CR on every line.
@@ -129,10 +142,12 @@ fn module_manifest_parses_and_validates() {
     assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
     assert_eq!(manifest.interfaces.len(), 1);
     assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
-    assert!(manifest.interfaces[0]
-        .capabilities
-        .iter()
-        .any(|c| matches!(c, CapabilitySpec::FsWrite { .. })));
+    assert!(
+        manifest.interfaces[0]
+            .capabilities
+            .iter()
+            .any(|cap| matches!(cap, CapabilitySpec::FsWrite { .. }))
+    );
 }
 
 #[tokio::test]
@@ -260,10 +275,17 @@ PUT 1*:
     );
 
     let out = tool
-        .execute(make_invocation(&patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .expect("block patch must execute");
-    assert!(!out.is_error, "unexpected block error: {}", first_text(&out));
+    assert!(
+        !out.is_error,
+        "unexpected block error: {}",
+        first_text(&out)
+    );
 
     let rs_after = fs::read_to_string(ws.dir.join("lib.rs")).unwrap();
     assert!(rs_after.contains("format!(\"hello {name}\")"));
@@ -298,6 +320,7 @@ async fn cross_file_cut_paste_named_register_persistence_mv_rem_and_new_file() {
     let src_b = "// destination\n";
     fs::write(ws.dir.join("a.rs"), src_a).unwrap();
     fs::write(ws.dir.join("b.rs"), src_b).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(ws.dir.join("b.rs"), PermissionsExt::from_mode(0o755)).unwrap();
 
     let fence = LiveEpochFence::initial();
@@ -330,7 +353,10 @@ PUT <1:
         file_hash(src_b),
     );
     let out1 = tool
-        .execute(make_invocation(&patch1, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&patch1, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(!out1.is_error, "patch1 failed: {}", first_text(&out1));
@@ -339,12 +365,15 @@ PUT <1:
     assert!(!ws.dir.join("b.rs").exists(), "b.rs should be moved");
     let moved = fs::read_to_string(ws.dir.join("sub dir/moved.rs")).unwrap();
     assert!(moved.contains("fn helper()"));
-    let moved_mode = fs::symlink_metadata(ws.dir.join("sub dir/moved.rs"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(moved_mode, 0o755, "MV + edit must preserve file mode");
+    #[cfg(unix)]
+    {
+        let moved_mode = fs::symlink_metadata(ws.dir.join("sub dir/moved.rs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(moved_mode, 0o755, "MV + edit must preserve file mode");
+    }
     assert_eq!(
         fs::read_to_string(ws.dir.join("brand_new.rs")).unwrap(),
         "// freshly created\npub const VERSION: u32 = 1;\n"
@@ -354,13 +383,18 @@ PUT <1:
     let new_tag = file_hash("// freshly created\npub const VERSION: u32 = 1;\n");
     let patch2 = format!("[brand_new.rs#{new_tag}]\nPUT >$ @helper\n");
     let out2 = tool
-        .execute(make_invocation(&patch2, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&patch2, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(!out2.is_error, "patch2 failed: {}", first_text(&out2));
-    assert!(fs::read_to_string(ws.dir.join("brand_new.rs"))
-        .unwrap()
-        .contains("fn helper()"));
+    assert!(
+        fs::read_to_string(ws.dir.join("brand_new.rs"))
+            .unwrap()
+            .contains("fn helper()")
+    );
 
     // #NEW on an already-existing file must fail closed!
     let dup_new = "[brand_new.rs#NEW]\nPUT <1:\n+overwrite attempt\n";
@@ -397,7 +431,10 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
         file_hash(file_one)
     );
     let res = tool
-        .execute(make_invocation(&bad_multi, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&bad_multi, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(res.is_error);
@@ -418,7 +455,10 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
         file_hash(file_one)
     );
     let echo_res = tool
-        .execute(make_invocation(&echo_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&echo_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(echo_res.is_error);
@@ -429,7 +469,10 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
     store.record_read("one.txt", file_one, Some(&[1, 2]));
     let unseen_patch = format!("[one.txt#{}]\nPUT 5.=5:\n+EPSILON\n", file_hash(file_one));
     let unseen_res = tool
-        .execute(make_invocation(&unseen_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&unseen_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(unseen_res.is_error);
@@ -438,10 +481,17 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
 
     // Now that line 5 was revealed & recorded, resending succeeds!
     let retry_res = tool
-        .execute(make_invocation(&unseen_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&unseen_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
-    assert!(!retry_res.is_error, "retry after reveal must succeed: {}", first_text(&retry_res));
+    assert!(
+        !retry_res.is_error,
+        "retry after reveal must succeed: {}",
+        first_text(&retry_res)
+    );
 
     // 4. Stale tag relocation: file_one was edited (or shifted externally), retry old tag ->
     //    reports stale tag + anchor relocation!
@@ -450,7 +500,10 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
     fs::write(ws.dir.join("one.txt"), shifted).unwrap();
     let stale_patch = format!("[one.txt#{old_tag}]\nPUT 3.=3:\n+GAMMA\n");
     let stale_res = tool
-        .execute(make_invocation(&stale_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&stale_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(stale_res.is_error);
@@ -464,7 +517,10 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
     let noop_patch = format!("[one.txt#{cur_tag}]\nPUT 1.=1:\n+inserted_top\n");
     for attempt in 1..=NOOP_HARD_LIMIT {
         let out = tool
-            .execute(make_invocation(&noop_patch, None, &fence), make_ctx(broker.clone()))
+            .execute(
+                make_invocation(&noop_patch, None, &fence),
+                make_ctx(broker.clone()),
+            )
             .await
             .unwrap();
         assert!(out.is_error);
@@ -480,10 +536,15 @@ async fn multi_file_atomic_staging_tag_mismatch_relocation_echo_seen_lines_and_n
 #[tokio::test]
 async fn security_confinement_blocks_readonly_root_stale_epoch_symlinks_and_git_hooks() {
     let ws = TempWorkspace::new("security");
-    let outside = TempWorkspace::new("outside");
-    fs::write(outside.dir.join("secret.txt"), "do-not-touch\n").unwrap();
     fs::write(ws.dir.join("ok.txt"), "hello\n").unwrap();
-    symlink(outside.dir.join("secret.txt"), ws.dir.join("escape.txt")).unwrap();
+
+    #[cfg(unix)]
+    let outside = {
+        let out_dir = TempWorkspace::new("outside");
+        fs::write(out_dir.dir.join("secret.txt"), "do-not-touch\n").unwrap();
+        symlink(out_dir.dir.join("secret.txt"), ws.dir.join("escape.txt")).unwrap();
+        out_dir
+    };
 
     let fence = LiveEpochFence::initial();
     let broker = Arc::new(ConfinedFsCapBroker::new(fence.clone()));
@@ -509,22 +570,25 @@ async fn security_confinement_blocks_readonly_root_stale_epoch_symlinks_and_git_
     assert!(matches!(err, SdkError::CapabilityDenied(_)));
 
     // 2. Symlink escape denied with hard SdkError::CapabilityDenied
-    let sym_patch = format!(
-        "[escape.txt#{}]\nPUT 1.=1:\n+pwned\n",
-        file_hash("do-not-touch\n")
-    );
-    let err = tool
-        .execute(
-            make_invocation(&sym_patch, Some("workspace"), &fence),
-            make_ctx(broker.clone()),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, SdkError::CapabilityDenied(_)));
-    assert_eq!(
-        fs::read_to_string(outside.dir.join("secret.txt")).unwrap(),
-        "do-not-touch\n"
-    );
+    #[cfg(unix)]
+    {
+        let sym_patch = format!(
+            "[escape.txt#{}]\nPUT 1.=1:\n+pwned\n",
+            file_hash("do-not-touch\n")
+        );
+        let err = tool
+            .execute(
+                make_invocation(&sym_patch, Some("workspace"), &fence),
+                make_ctx(broker.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SdkError::CapabilityDenied(_)));
+        assert_eq!(
+            fs::read_to_string(outside.dir.join("secret.txt")).unwrap(),
+            "do-not-touch\n"
+        );
+    }
 
     // 3. Reserved metadata path (.git/hooks/pre-commit) denied with hard SdkError::CapabilityDenied
     let git_patch = "[.git/hooks/pre-commit#NEW]\nPUT <1:\n+#!/bin/sh\n+echo pwn\n";
@@ -540,10 +604,7 @@ async fn security_confinement_blocks_readonly_root_stale_epoch_symlinks_and_git_
     // 4. Stale fencing epoch denied with hard SdkError::StaleEpoch
     let stale_inv = make_invocation(&ok_patch, Some("workspace"), &fence);
     fence.advance_policy(PolicyEpoch::new(2));
-    let err = tool
-        .execute(stale_inv, make_ctx(broker))
-        .await
-        .unwrap_err();
+    let err = tool.execute(stale_inv, make_ctx(broker)).await.unwrap_err();
     assert!(matches!(err, SdkError::StaleEpoch(_)));
 }
 
@@ -553,11 +614,11 @@ async fn security_confinement_blocks_readonly_root_stale_epoch_symlinks_and_git_
 
 #[tokio::test]
 async fn astra_c1_h2_multi_file_commit_failure_rolls_back_prior_files_and_store() {
+    use std::{collections::HashMap, sync::Mutex};
+
     use async_trait::async_trait;
     use oms_contracts::RelativeResourcePath;
-    use oms_tool_edit::{apply_patch_transactional, BackendError, FileBackend};
-    use std::collections::HashMap;
-    use std::sync::Mutex;
+    use oms_tool_edit::{BackendError, FileBackend, apply_patch_transactional};
 
     struct FailingSecondWriteBackend {
         files: Mutex<HashMap<String, Vec<u8>>>,
@@ -650,7 +711,11 @@ async fn astra_c1_h2_multi_file_commit_failure_rolls_back_prior_files_and_store(
     assert_eq!(guard.get("moved.txt").unwrap(), b"orig-mv\n");
     assert!(!guard.contains_key("moved_dest.txt"));
     // Neither snapshot store nor clipboard registers should have been mutated!
-    assert!(store.by_hash("first.txt", &file_hash("changed-1\n")).is_none());
+    assert!(
+        store
+            .by_hash("first.txt", &file_hash("changed-1\n"))
+            .is_none()
+    );
     assert!(!store.start_clipboard_batch().named.contains_key("saved"));
 }
 
@@ -695,13 +760,20 @@ MV x.txt
         .execute(make_invocation(&patch, None, &fence), make_ctx(broker))
         .await
         .unwrap();
-    assert!(!out.is_error, "move chain + swap must succeed: {}", first_text(&out));
+    assert!(
+        !out.is_error,
+        "move chain + swap must succeed: {}",
+        first_text(&out)
+    );
 
     assert!(!ws.dir.join("a.txt").exists());
     assert_eq!(fs::read_to_string(ws.dir.join("b.txt")).unwrap(), "A\n");
     assert_eq!(fs::read_to_string(ws.dir.join("c.txt")).unwrap(), "B\n");
     assert_eq!(fs::read_to_string(ws.dir.join("x.txt")).unwrap(), "Y\n");
-    assert_eq!(fs::read_to_string(ws.dir.join("y.txt")).unwrap(), "X_SWAPPED\n");
+    assert_eq!(
+        fs::read_to_string(ws.dir.join("y.txt")).unwrap(),
+        "X_SWAPPED\n"
+    );
 }
 
 #[tokio::test]
@@ -726,7 +798,10 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
     // H3: Verbatim YAML numbered keys are NOT stripped
     let yaml_patch = "[example.yaml#NEW]\nPUT <1:\n+1: first\n+2: second\n+3: third\n";
     let out = tool
-        .execute(make_invocation(yaml_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(yaml_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
     assert!(!out.is_error);
@@ -742,10 +817,17 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
         file_hash("first\nsecond\n"),
     );
     let out_eol = tool
-        .execute(make_invocation(&eol_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&eol_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
-    assert!(!out_eol.is_error, "mixed eol edit failed: {}", first_text(&out_eol));
+    assert!(
+        !out_eol.is_error,
+        "mixed eol edit failed: {}",
+        first_text(&out_eol)
+    );
     assert_eq!(
         fs::read(ws.dir.join("mixed.txt")).unwrap(),
         b"one\r\ntwo\nTHREE\r\n"
@@ -763,11 +845,21 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
         "[a.txt#{tag_a}]\nCUT 1.=1 @r\n[b.txt#{tag_b}]\nPUT >$ @r\n[a.txt#{tag_a}]\nCUT 2.=2 @r\n"
     );
     let out_il = tool
-        .execute(make_invocation(&interleave_patch, None, &fence), make_ctx(broker.clone()))
+        .execute(
+            make_invocation(&interleave_patch, None, &fence),
+            make_ctx(broker.clone()),
+        )
         .await
         .unwrap();
-    assert!(!out_il.is_error, "interleaved clipboard failed: {}", first_text(&out_il));
-    assert_eq!(fs::read_to_string(ws.dir.join("b.txt")).unwrap(), "head\nalpha\n");
+    assert!(
+        !out_il.is_error,
+        "interleaved clipboard failed: {}",
+        first_text(&out_il)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.dir.join("b.txt")).unwrap(),
+        "head\nalpha\n"
+    );
     assert_eq!(fs::read_to_string(ws.dir.join("a.txt")).unwrap(), "");
 
     // H8: Oversized staged output (> 4 MiB) rejected BEFORE writing earlier section!
@@ -777,7 +869,10 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
         file_hash("head\nalpha\n")
     );
     let out_big = tool
-        .execute(make_invocation(&oversized_patch, None, &fence), make_ctx(broker))
+        .execute(
+            make_invocation(&oversized_patch, None, &fence),
+            make_ctx(broker),
+        )
         .await
         .unwrap();
     assert!(out_big.is_error);
@@ -790,7 +885,7 @@ async fn astra_h3_h4_h7_h8_verbatim_yaml_mixed_eol_interleaved_clipboard_and_siz
 
 #[test]
 fn astra_h5_h6_m3_m4_block_resolver_edge_cases() {
-    use oms_tool_edit::{resolve_block_at, Rejection};
+    use oms_tool_edit::{Rejection, resolve_block_at};
 
     // H5: Inline attribute + single-line fn must NOT skip into fn second()!
     let rust_attr = "#[inline] fn first() {}\nfn second() {\n    work();\n}\n";
@@ -804,7 +899,8 @@ fn astra_h5_h6_m3_m4_block_resolver_edge_cases() {
     assert_eq!((span.start, span.end), (1, 5));
 
     // M3: Python dedented comment inside suite does NOT prematurely end the block!
-    let py_comment = "def example():\n    first()\n# explanatory comment\n    second()\n\nnext_statement()\n";
+    let py_comment =
+        "def example():\n    first()\n# explanatory comment\n    second()\n\nnext_statement()\n";
     let py_span = resolve_block_at("app.py", py_comment, 1).unwrap();
     assert_eq!((py_span.start, py_span.end), (1, 4));
 
@@ -818,7 +914,25 @@ fn astra_h5_h6_m3_m4_block_resolver_edge_cases() {
 async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
     use oms_contracts::ToolProgressUpdate;
     use oms_sdk::ProgressSink;
-    use oms_tool_edit::{apply_edits, parse_patch, unified_diff, Anchor, Clipboard, Cursor, Edit, Rejection};
+    use oms_tool_edit::{
+        Anchor, Clipboard, Cursor, Edit, Rejection, apply_edits, parse_patch, unified_diff,
+    };
+
+    struct FailingPostCommitProgress {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ProgressSink for FailingPostCommitProgress {
+        async fn report(&self, _update: ToolProgressUpdate, _ctx: Vec<u8>) -> Result<(), SdkError> {
+            let count = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if count == 0 {
+                Ok(())
+            } else {
+                Err(SdkError::Internal("sink closed after commit".into()))
+            }
+        }
+    }
 
     // M1: Intentional blank final line without trailing newline + EOF insert
     let m1_edits = vec![
@@ -908,21 +1022,6 @@ async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
     assert!(rem_then_cut.sections[0].parse_body().is_err());
 
     // M2 (BOM on #NEW), L3 (trailing Markdown spaces in summary), and M8 (post-commit progress fail)
-    struct FailingPostCommitProgress {
-        calls: std::sync::atomic::AtomicUsize,
-    }
-    #[async_trait::async_trait]
-    impl ProgressSink for FailingPostCommitProgress {
-        async fn report(&self, _u: ToolProgressUpdate, _c: Vec<u8>) -> Result<(), SdkError> {
-            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if n == 0 {
-                Ok(())
-            } else {
-                Err(SdkError::Internal("sink closed after commit".into()))
-            }
-        }
-    }
-
     let ws = TempWorkspace::new("astra-m2-m8-l3");
     let fence = LiveEpochFence::initial();
     let broker = Arc::new(ConfinedFsCapBroker::new(fence.clone()));
@@ -944,6 +1043,7 @@ async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
             }),
         ),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     };
     let out = tool
         .execute(make_invocation(bom_md_patch, None, &fence), ctx)
@@ -969,8 +1069,14 @@ async fn astra_m1_m2_m5_m6_m8_m9_l1_l2_l3_l4_regressions() {
         .execute(make_invocation(&follow_up, None, &fence), make_ctx(broker))
         .await
         .unwrap();
-    assert!(!out2.is_error, "follow-up after BOM #NEW failed: {}", first_text(&out2));
-    assert!(fs::read_to_string(ws.dir.join("doc.md"))
-        .unwrap()
-        .starts_with('\u{FEFF}'));
+    assert!(
+        !out2.is_error,
+        "follow-up after BOM #NEW failed: {}",
+        first_text(&out2)
+    );
+    assert!(
+        fs::read_to_string(ws.dir.join("doc.md"))
+            .unwrap()
+            .starts_with('\u{FEFF}')
+    );
 }
