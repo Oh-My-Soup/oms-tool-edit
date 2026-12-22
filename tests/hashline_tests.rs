@@ -1,3 +1,5 @@
+//! The `edit` tool as a model uses it: line edits, blocks, registers, moves and removals.
+
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{fs, path::PathBuf, sync::Arc};
