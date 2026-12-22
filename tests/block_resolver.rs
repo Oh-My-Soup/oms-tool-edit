@@ -123,7 +123,7 @@ fn an_unclear_end_is_refused() {
 #[test]
 fn a_block_that_the_preprocessor_splits_is_refused() {
     let branches = "namespace n {\nint f() {\n#ifdef A\n  if (a) {\n#else\n  if (b) {\n#endif\n    g();\n  }\n}\nint h() {\n}\n}\n";
-    assert!(refused("a.cpp", branches, 2).contains("line 5 splits the block"));
+    assert!(refused("a.cpp", branches, 2).contains("splits the block at line 5"));
     refused("a.cs", branches, 2);
     let headers = "#ifdef A\nint f(int a) {\n#else\nint f() {\n#endif\n  g();\n}\n";
     refused("a.c", headers, 2);
@@ -131,6 +131,169 @@ fn a_block_that_the_preprocessor_splits_is_refused() {
 
     let balanced = "int f() {\n#if A\n  if (a) {\n  }\n# else\n  g();\n#endif\n}\nint h() {\n}\n";
     assert_eq!(block("a.c", balanced, 1), (1, 8));
+
+    for unclear in [
+        "int f() {\n#if A\n}\n#else\n}\n#endif\n",
+        "int f() {\n  g();\n#if A\n}\n#endif\n}\n",
+        "int f() {\n#if A\n  if (a) {\n#endif\n  g();\n#if A\n  }\n#endif\n}\n",
+        "int f() {\n#if A\n#if B\n}\n#else\n}\n#endif\n#endif\n}\n",
+        "int f() {\n#if A\n  g();\n#else\n  if (a) {\n#endif\n  }\n}\n}\n",
+        "struct S\n#if A\n{\n  int a;\n};\n#else\n{\n};\n#endif\n",
+        "if (a) {\n}\n#if A\nelse {\n}\n#endif\n",
+    ] {
+        for path in ["a.c", "a.cs", "a.mm"] {
+            refused(path, unclear, 1);
+        }
+    }
+
+    for (clear, end) in [
+        (
+            "int f() {\n#if A\n#if B\n  g();\n#elif C\n  if (a) {\n  }\n#endif\n#endif\n}\n",
+            10,
+        ),
+        (
+            "int f() {\n  if (a) {\n#if A\n  } else {\n#endif\n  }\n}\n",
+            7,
+        ),
+        (
+            "int f() {\n/* */ #if A\n  g();\n#endif\n}\n#if A\nint h() {\n}\n#endif\n",
+            5,
+        ),
+        (
+            "int f() {\n#define OPEN(x) if (x) { \\\n  while (x) {\n}\nint h() {\n}\n",
+            4,
+        ),
+    ] {
+        assert_eq!(block("a.c", clear, 1), (1, end), "{clear}");
+    }
+}
+
+/// Where the block that starts on line 1 ends in every build, with one entry for each choice of
+/// the branches. `lines` are single brackets and directives.
+fn ends_in_every_build(lines: &[&str]) -> Vec<Option<usize>> {
+    let conditions = lines.iter().filter(|line| **line == "#if").count();
+    // An `#if` with one `#elif` and an `#else` has three branches.
+    let builds = 4_usize.pow(u32::try_from(conditions).unwrap());
+    (0..builds)
+        .map(|build| {
+            let mut choices = build;
+            // The chosen branch of each open `#if`, and the current one.
+            let mut open: Vec<(usize, usize)> = Vec::new();
+            let mut depth = 0_usize;
+            for (index, line) in lines.iter().enumerate() {
+                match *line {
+                    "#if" => {
+                        open.push((choices % 4, 0));
+                        choices /= 4;
+                    }
+                    "#elif" => open.last_mut().unwrap().1 += 1,
+                    // An `#else` is taken if no branch before it is.
+                    "#else" => {
+                        let (chosen, current) = open.last_mut().unwrap();
+                        *current = (*chosen).max(*current + 1);
+                    }
+                    "#endif" => drop(open.pop()),
+                    _ if open.iter().any(|(chosen, current)| chosen != current) => {}
+                    "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                    _ => depth += 1,
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+/// Whether the directives in `lines` belong together, and whether each branch also leaves the
+/// number of open brackets as it was without closing the block.
+fn check_branches(lines: &[&str]) -> (bool, bool) {
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut depth = 1_usize;
+    let mut is_balanced = true;
+    for line in lines {
+        match (*line, open.last_mut()) {
+            ("#if", _) => open.push((depth, false)),
+            ("#elif" | "#else", Some((start, has_else))) if !*has_else => {
+                is_balanced &= *start == depth;
+                *has_else = *line == "#else";
+            }
+            ("#endif", Some((start, _))) => {
+                is_balanced &= *start == depth;
+                open.pop();
+            }
+            ("{", _) => depth += 1,
+            ("}", current) => {
+                if depth == 1 {
+                    // What comes after the end does not matter, unless it is in a branch.
+                    return (check_directives(lines), is_balanced && current.is_none());
+                }
+                depth -= 1;
+            }
+            _ => return (false, false),
+        }
+    }
+    (open.is_empty(), is_balanced)
+}
+
+fn check_directives(lines: &[&str]) -> bool {
+    let mut open = Vec::new();
+    lines.iter().all(|line| match (*line, open.last_mut()) {
+        ("#if", _) => {
+            open.push(false);
+            true
+        }
+        ("#elif" | "#else", Some(has_else)) if !*has_else => {
+            *has_else = *line == "#else";
+            true
+        }
+        ("#endif", Some(_)) => open.pop().is_some(),
+        ("{" | "}", _) => true,
+        _ => false,
+    }) && open.is_empty()
+}
+
+#[test]
+fn a_block_with_preprocessor_branches_ends_at_the_same_line_in_every_build() {
+    const PARTS: [&str; 6] = ["{", "}", "#if", "#elif", "#else", "#endif"];
+    const LENGTH: u32 = 7;
+    let (mut resolved, mut refused) = (0, 0);
+    for number in 0..PARTS.len().pow(LENGTH) {
+        let body: Vec<&str> = (0..LENGTH)
+            .map(|digit| PARTS[number / PARTS.len().pow(digit) % PARTS.len()])
+            .collect();
+        let (is_valid, is_balanced) = check_branches(&body);
+        if !is_valid {
+            continue;
+        }
+        let lines: Vec<&str> = ["f() {"]
+            .into_iter()
+            .chain(body)
+            .chain(["}"; LENGTH as usize + 1])
+            .collect();
+        let text = lines.join("\n");
+        if let Ok(span) = resolve_block_at("a.c", &text, 1) {
+            let end = usize::try_from(span.end).unwrap();
+            assert!(
+                ends_in_every_build(&lines)
+                    .iter()
+                    .all(|line| *line == Some(end)),
+                "ends on line {end}:\n{text}"
+            );
+            assert!(
+                check_directives(&lines[1..end]),
+                "ends on line {end}:\n{text}"
+            );
+            resolved += 1;
+        } else {
+            assert!(!is_balanced, "refused:\n{text}");
+            refused += 1;
+        }
+    }
+    assert!(resolved > 1000 && refused > 1000, "{resolved} {refused}");
 }
 
 #[test]

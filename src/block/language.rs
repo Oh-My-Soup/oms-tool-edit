@@ -76,6 +76,11 @@ impl Language {
         )
     }
 
+    /// Unknown files are included, because Objective-C and shaders are among them.
+    pub(super) const fn has_preprocessor(self) -> bool {
+        matches!(self, Self::CFamily | Self::CSharp | Self::Other)
+    }
+
     pub(super) const fn has_slash_comments(self) -> bool {
         !matches!(self, Self::Css | Self::HashComments)
     }

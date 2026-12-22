@@ -5,6 +5,28 @@
 
 use super::language::Language;
 
+/// The preprocessor directives of C and C#.
+const DIRECTIVES: [&str; 18] = [
+    "define",
+    "elif",
+    "elifdef",
+    "elifndef",
+    "else",
+    "endif",
+    "endregion",
+    "error",
+    "if",
+    "ifdef",
+    "ifndef",
+    "include",
+    "line",
+    "nullable",
+    "pragma",
+    "region",
+    "undef",
+    "warning",
+];
+
 /// One byte of code. The opening quote of a string stands for the whole string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CodeByte {
@@ -106,34 +128,20 @@ impl<'a> CodeBytes<'a> {
     /// Read until the bracket that closes one of the kind `open`, which was just read. Returns
     /// the closing byte.
     ///
-    /// The branches of an `#if` can each open the same block. The brackets are then counted twice,
-    /// so a block with such branches has no clear end.
+    /// A block that begins or ends in only one branch of an `#if` has no clear end and is refused.
     pub(super) fn matching(&mut self, open: u8, close: u8) -> Result<CodeByte, String> {
         let mut depth = 1_usize;
-        let mut depths_at_if = Vec::new();
+        let mut directives = Directives::after(self.line);
         while let Some(found) = self.next()? {
-            let is_clear = match self.conditional_directive(found) {
-                Some("if" | "ifdef" | "ifndef") => {
-                    depths_at_if.push(depth);
-                    true
-                }
-                Some("else" | "elif" | "elifdef" | "elifndef") => {
-                    depths_at_if.last() == Some(&depth)
-                }
-                Some("endif") => depths_at_if.pop().is_some(),
-                _ => true,
-            };
-            if !is_clear {
-                return Err(format!(
-                    "the preprocessor directive on line {} splits the block",
-                    found.line.saturating_add(1)
-                ));
+            if directives.read(self, found, depth)? {
+                continue;
             }
             if found.byte == open {
                 depth = depth.saturating_add(1);
             } else if found.byte == close {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
+                    directives.expect_closed(found.line)?;
                     return Ok(found);
                 }
             }
@@ -141,15 +149,27 @@ impl<'a> CodeBytes<'a> {
         Err("unbalanced block delimiter before end of file".to_owned())
     }
 
-    /// The name of the preprocessor directive that starts at `found`.
-    fn conditional_directive(&self, found: CodeByte) -> Option<&'a str> {
-        if found.byte != b'#' || !matches!(self.language, Language::CFamily | Language::CSharp) {
+    /// The name of the preprocessor directive whose `#` is `found`, and the last line of it.
+    fn directive_at(&self, found: CodeByte) -> Option<(&'a str, usize)> {
+        if found.byte != b'#' || !self.language.has_preprocessor() {
             return None;
         }
-        let directive = self.lines.get(found.line)?.trim_start().strip_prefix('#')?;
-        directive
+        let after = self
+            .lines
+            .get(found.line)?
+            .get(found.col.saturating_add(1)..)?;
+        let name = after
+            .trim_start()
             .split(|ch: char| !ch.is_ascii_alphabetic())
-            .find(|word| !word.is_empty())
+            .next()
+            .filter(|name| DIRECTIVES.contains(name))?;
+        let continued = self
+            .lines
+            .iter()
+            .skip(found.line)
+            .take_while(|line| line.ends_with('\\'))
+            .count();
+        Some((name, found.line.saturating_add(continued)))
     }
 
     fn next_line(&mut self) {
@@ -428,6 +448,84 @@ impl<'a> CodeBytes<'a> {
         }
         self.advance(length);
     }
+}
+
+/// The preprocessor directives of a stretch of code. Their text is not code, and what is between
+/// them can be missing when the program is built.
+pub(super) struct Directives {
+    /// Line of the last byte. A directive is the first code on its line.
+    previous_line: usize,
+    /// Last line of the last directive.
+    end: Option<usize>,
+    /// Open brackets at each `#if` that has no `#endif` yet.
+    depths_at_if: Vec<usize>,
+}
+
+impl Directives {
+    /// For the code that follows a byte on `line`.
+    pub(super) fn after(line: usize) -> Self {
+        Self {
+            previous_line: line,
+            end: None,
+            depths_at_if: Vec::new(),
+        }
+    }
+
+    /// Whether `found`, the next byte of `code`, belongs to a directive. `depth` is the number of
+    /// open brackets before it.
+    ///
+    /// Every branch has to leave as many brackets open as there were at its `#if`. Only then are
+    /// the brackets the same in every build.
+    pub(super) fn read(
+        &mut self,
+        code: &CodeBytes<'_>,
+        found: CodeByte,
+        depth: usize,
+    ) -> Result<bool, String> {
+        let is_first = found.line != self.previous_line;
+        self.previous_line = found.line;
+        if self.end.is_some_and(|end| found.line <= end) {
+            return Ok(true);
+        }
+        let Some((name, end)) = code.directive_at(found).filter(|_| is_first) else {
+            return Ok(false);
+        };
+        self.end = Some(end);
+        let is_clear = match name {
+            "if" | "ifdef" | "ifndef" => {
+                self.depths_at_if.push(depth);
+                true
+            }
+            "else" | "elif" | "elifdef" | "elifndef" => self.depths_at_if.last() == Some(&depth),
+            "endif" => self.depths_at_if.pop() == Some(depth),
+            _ => true,
+        };
+        if is_clear {
+            Ok(true)
+        } else {
+            Err(split_by_directive(found.line))
+        }
+    }
+
+    pub(super) fn has_read_any(&self) -> bool {
+        self.end.is_some()
+    }
+
+    /// Refuse a bracket on `line` if it is in a branch that began after the start.
+    pub(super) fn expect_closed(&self, line: usize) -> Result<(), String> {
+        if self.depths_at_if.is_empty() {
+            Ok(())
+        } else {
+            Err(split_by_directive(line))
+        }
+    }
+}
+
+fn split_by_directive(line: usize) -> String {
+    format!(
+        "a preprocessor condition splits the block at line {}",
+        line.saturating_add(1)
+    )
 }
 
 /// `r"…"`, `r#"…"#` and the same with the prefix `b` or `c`.

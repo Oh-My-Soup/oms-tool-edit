@@ -2,7 +2,7 @@
 
 use super::{
     annotations::skip_leading_annotations,
-    code::{CodeByte, CodeBytes},
+    code::{CodeByte, CodeBytes, Directives},
     language::Language,
     leading_indent,
 };
@@ -58,6 +58,12 @@ pub(super) fn resolve_brace_block(
             col = next.col;
             continue;
         }
+        if has_clause_after_directive(lines, after.clone(), block.close.line, can_have_catch) {
+            return Err(format!(
+                "a preprocessor condition after line {} splits it from its next clause",
+                line_number(block.close.line)
+            ));
+        }
         if opens_another_block(after, block.close.line)? {
             return Err(format!(
                 "its last line {} opens another block",
@@ -88,6 +94,7 @@ fn scan_block(
     let mut paren_depth = 0_usize;
     let mut has_parens = false;
     let mut previous: Option<CodeByte> = None;
+    let mut directives = Directives::after(start_line);
     while let Some(found) = code.next()? {
         if found.line.saturating_sub(start_line) > MAX_HEADER_LINES {
             return Err("no opening `{` found within declaration header".to_owned());
@@ -102,6 +109,10 @@ fn scan_block(
             _ => {}
         }
         let mut last = found;
+        if directives.read(&code, found, paren_depth)? {
+            previous = Some(found);
+            continue;
+        }
         match found.byte {
             b'(' => {
                 paren_depth = paren_depth.saturating_add(1);
@@ -121,6 +132,7 @@ fn scan_block(
             b'{' if paren_depth == 0 => {
                 last = code.matching(b'{', b'}')?;
                 if last.line != found.line || !more_code_on_line(&code, last.line)? {
+                    directives.expect_closed(found.line)?;
                     return Ok(Block {
                         open: found,
                         close: last,
@@ -131,6 +143,7 @@ fn scan_block(
             b'[' if paren_depth == 0 => {
                 last = code.matching(b'[', b']')?;
                 if last.line != found.line && found.line == start_line {
+                    directives.expect_closed(found.line)?;
                     return Ok(Block {
                         open: found,
                         close: last,
@@ -254,6 +267,10 @@ fn find_continuation_clause(
     // An error in the code after the block does not make the block wrong.
     let next = after.next().ok()??;
     let rest = lines.get(next.line)?.get(next.col..)?;
+    starts_with_clause(rest, can_have_catch).then_some(next)
+}
+
+fn starts_with_clause(text: &str, can_have_catch: bool) -> bool {
     let keywords: &[&str] = if can_have_catch {
         &["else", "catch", "finally"]
     } else {
@@ -261,8 +278,29 @@ fn find_continuation_clause(
     };
     keywords
         .iter()
-        .any(|keyword| starts_with_token(rest, keyword))
-        .then_some(next)
+        .any(|keyword| starts_with_token(text, keyword))
+}
+
+/// Whether only directives are between the block and a clause that belongs to it, so that the
+/// clause is not there in every build.
+fn has_clause_after_directive(
+    lines: &[&str],
+    mut after: CodeBytes<'_>,
+    close_line: usize,
+    can_have_catch: bool,
+) -> bool {
+    let mut directives = Directives::after(close_line);
+    while let Ok(Some(found)) = after.next() {
+        // An error says that the block itself is in a branch, which is fine here.
+        if !directives.read(&after, found, 0).unwrap_or(true) {
+            return directives.has_read_any()
+                && lines
+                    .get(found.line)
+                    .and_then(|text| text.get(found.col..))
+                    .is_some_and(|rest| starts_with_clause(rest, can_have_catch));
+        }
+    }
+    false
 }
 
 /// Whether the rest of `line` opens a block or list that it does not close. The end of that one
