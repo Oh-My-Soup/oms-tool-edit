@@ -11,7 +11,7 @@ pub(super) enum Language {
     Rust,
     JavaScript,
     Go,
-    /// C, C++ and their headers.
+    /// C, C++, Objective-C, shaders and others that use the C preprocessor.
     CFamily,
     CSharp,
     Java,
@@ -43,7 +43,12 @@ impl Language {
                 "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte",
             ) => Self::JavaScript,
             Some("go") => Self::Go,
-            Some("c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "ino") => Self::CFamily,
+            Some(
+                "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "inl"
+                | "ipp" | "tpp" | "txx" | "tcc" | "ixx" | "cppm" | "ino" | "m" | "mm" | "cl" | "cu"
+                | "cuh" | "metal" | "glsl" | "vert" | "frag" | "geom" | "tesc" | "tese" | "comp"
+                | "hlsl" | "hlsli" | "fx" | "fxh" | "cginc" | "usf" | "ush" | "dts" | "dtsi",
+            ) => Self::CFamily,
             Some("cs") => Self::CSharp,
             Some("java" | "groovy" | "gradle") => Self::Java,
             Some("kt" | "kts" | "scala" | "dart") => Self::Kotlin,
@@ -76,9 +81,9 @@ impl Language {
         )
     }
 
-    /// Unknown files are included, because Objective-C and shaders are among them.
+    /// Unknown files are left out, because `#` starts a selector or a comment in many of them.
     pub(super) const fn has_preprocessor(self) -> bool {
-        matches!(self, Self::CFamily | Self::CSharp | Self::Other)
+        matches!(self, Self::CFamily | Self::CSharp)
     }
 
     pub(super) const fn has_slash_comments(self) -> bool {

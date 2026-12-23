@@ -75,6 +75,10 @@ pub(super) struct CodeBytes<'a> {
     previous: Option<u8>,
     /// Line and columns of the last word.
     word: (usize, usize, usize),
+    /// For each open `(` in JavaScript, whether it holds the condition of an `if` or a loop.
+    conditions: Vec<bool>,
+    /// The entry of the last `)`, `None` if its `(` was not read.
+    after_condition: Option<bool>,
 }
 
 impl<'a> CodeBytes<'a> {
@@ -89,6 +93,8 @@ impl<'a> CodeBytes<'a> {
             after_blank_line: false,
             previous: None,
             word: (0, 0, 0),
+            conditions: Vec::new(),
+            after_condition: None,
         }
     }
 
@@ -163,13 +169,26 @@ impl<'a> CodeBytes<'a> {
             .split(|ch: char| !ch.is_ascii_alphabetic())
             .next()
             .filter(|name| DIRECTIVES.contains(name))?;
-        let continued = self
-            .lines
-            .iter()
-            .skip(found.line)
-            .take_while(|line| line.ends_with('\\'))
-            .count();
-        Some((name, found.line.saturating_add(continued)))
+        Some((name, directive_end(self.lines, found.line, self.language)))
+    }
+
+    /// The last line of the directive whose `#` is `found`, if any text can follow its name, as in
+    /// `#region Don't touch`.
+    fn free_text_end(&self, text: &str, found: CodeByte) -> Option<usize> {
+        let (name, end) = self.directive_at(found)?;
+        let is_free_text = matches!(
+            name,
+            "region" | "endregion" | "error" | "warning" | "pragma"
+        ) && text.get(..found.col)?.trim().is_empty();
+        // In C, a comment that starts in a directive can end after it.
+        let has_comment = self.language == Language::CFamily
+            && self
+                .lines
+                .iter()
+                .take(end.saturating_add(1))
+                .skip(found.line)
+                .any(|line| line.contains("/*"));
+        (is_free_text && !has_comment).then_some(end)
     }
 
     fn next_line(&mut self) {
@@ -192,6 +211,15 @@ impl<'a> CodeBytes<'a> {
             self.next_line();
             return Ok(None);
         }
+        if self.language == Language::JavaScript
+            && rest.starts_with(b"//")
+            && rest.iter().any(|byte| b"(){}[]\"'`*".contains(byte))
+        {
+            return Err(format!(
+                "`//` on line {} can start a comment or belong to a text",
+                self.line.saturating_add(1)
+            ));
+        }
         if self.language != Language::HashComments && rest.starts_with(b"/*") {
             self.mode = Mode::BlockComment { depth: 1 };
             self.advance(2);
@@ -213,9 +241,13 @@ impl<'a> CodeBytes<'a> {
         if let Some((mode, length)) = self.string_start(text, rest) {
             self.mode = mode;
             self.advance(length);
+        } else if let Some(end) = self.free_text_end(text, found) {
+            self.line = end;
+            self.col = self.lines.get(end).map_or(0, |last| last.len());
         } else {
-            let length = self.token_length(text, rest);
+            let length = self.token_length(text, rest)?;
             self.track_word(byte);
+            self.track_condition(byte);
             self.advance(length);
         }
         self.previous = Some(byte);
@@ -242,8 +274,13 @@ impl<'a> CodeBytes<'a> {
             .checked_sub(1)
             .and_then(|col| text.as_bytes().get(col).copied());
         if rest.starts_with(b"//") && self.language.has_slash_comments() {
-            // `url(https://…)`
-            return !(self.language == Language::Scss && before == Some(b':'));
+            return match self.language {
+                // `url(https://…)`
+                Language::Scss => before != Some(b':'),
+                // `<a>https://…</a>` and `<b>// text</b>`
+                Language::JavaScript => !matches!(before, Some(b':' | b'>')),
+                _ => true,
+            };
         }
         if rest.starts_with(b"#") && self.language.has_hash_comments() {
             return before.is_none_or(|before| before.is_ascii_whitespace() || before == b';')
@@ -312,16 +349,23 @@ impl<'a> CodeBytes<'a> {
 
     /// The length of a token that is no string. It is 1, except for tokens that can hold a brace
     /// or a quote.
-    fn token_length(&self, text: &str, rest: &[u8]) -> usize {
+    fn token_length(&self, text: &str, rest: &[u8]) -> Result<usize, String> {
         let token = text.get(self.col..).unwrap_or_default();
-        match (self.language, rest) {
+        Ok(match (self.language, rest) {
             (Language::Rust, [b'\'', ..]) => rust_char_literal(token).unwrap_or(1),
             (Language::HashComments, [b'\\', _, ..]) => 2,
-            (Language::JavaScript, [b'/', ..]) if self.regex_can_start(text) => {
-                regex_literal(rest).unwrap_or(1)
-            }
+            (Language::JavaScript, [b'/', ..]) => match self.regex_can_start() {
+                Some(true) => regex_literal(rest).unwrap_or(1),
+                None if changes_as_regex(rest) => {
+                    return Err(format!(
+                        "`/` on line {} can start a regular expression or be a division",
+                        self.line.saturating_add(1)
+                    ));
+                }
+                _ => 1,
+            },
             _ => 1,
-        }
+        })
     }
 
     /// The word that ends right before the cursor.
@@ -334,8 +378,41 @@ impl<'a> CodeBytes<'a> {
         }
     }
 
+    /// The last word, which other code can follow.
+    fn last_word(&self) -> &'a str {
+        let (line, start, end) = self.word;
+        self.lines
+            .get(line)
+            .and_then(|text| text.get(start..end))
+            .unwrap_or_default()
+    }
+
+    /// Remember for each pair of parentheses whether a statement comes after it, and not an
+    /// operator.
+    fn track_condition(&mut self, byte: u8) {
+        if self.language != Language::JavaScript {
+            return;
+        }
+        match byte {
+            b'(' => {
+                let (line, start, _) = self.word;
+                let is_member = self
+                    .lines
+                    .get(line)
+                    .and_then(|text| text.get(..start))
+                    .is_some_and(|before| before.ends_with('.'));
+                let is_condition = self.previous.is_some_and(is_word_byte)
+                    && matches!(self.last_word(), "if" | "while" | "for" | "with")
+                    && !is_member;
+                self.conditions.push(is_condition);
+            }
+            b')' => self.after_condition = self.conditions.pop(),
+            _ => {}
+        }
+    }
+
     fn track_word(&mut self, byte: u8) {
-        if !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$') {
+        if !is_word_byte(byte) {
             return;
         }
         let (line, start, end) = self.word;
@@ -348,59 +425,40 @@ impl<'a> CodeBytes<'a> {
     }
 
     /// Whether a `/` at the cursor can start a regular expression: an operator or the start of an
-    /// expression comes before it, and not a value.
-    fn regex_can_start(&self, text: &str) -> bool {
+    /// expression comes before it, and not a value. `None` if that is not clear.
+    fn regex_can_start(&self) -> Option<bool> {
         let Some(previous) = self.previous else {
-            return true;
+            return Some(true);
         };
-        if previous.is_ascii_alphanumeric() || previous == b'_' || previous == b'$' {
-            let (line, start, end) = self.word;
-            let word = if line == self.line {
-                text.get(start..end)
-            } else {
-                self.lines.get(line).and_then(|text| text.get(start..end))
-            };
-            return matches!(
-                word,
-                Some(
-                    "return"
-                        | "typeof"
-                        | "case"
-                        | "in"
-                        | "of"
-                        | "do"
-                        | "else"
-                        | "void"
-                        | "delete"
-                        | "throw"
-                        | "new"
-                        | "await"
-                        | "yield"
-                        | "instanceof"
-                )
-            );
+        if is_word_byte(previous) {
+            return Some(matches!(
+                self.last_word(),
+                "return"
+                    | "typeof"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "do"
+                    | "else"
+                    | "void"
+                    | "delete"
+                    | "throw"
+                    | "new"
+                    | "await"
+                    | "yield"
+                    | "instanceof"
+            ));
         }
-        // `<` is left out for the closing tags of JSX.
-        matches!(
-            previous,
-            b'(' | b','
-                | b'='
-                | b':'
-                | b'['
-                | b'!'
-                | b'&'
-                | b'|'
-                | b'?'
-                | b'{'
-                | b';'
-                | b'+'
-                | b'-'
-                | b'*'
-                | b'%'
-                | b'~'
-                | b'^'
-                | b'>'
-        )
+        match previous {
+            // `if (a) /b/.test(c)` or `(a + b) / c`
+            b')' => self.after_condition,
+            // The end of a block, of an object or of an expression in JSX.
+            b'}' => None,
+            // `<` is left out for the closing tags of JSX.
+            b'(' | b',' | b'=' | b':' | b'[' | b'!' | b'&' | b'|' | b'?' | b'{' | b';' | b'+'
+            | b'-' | b'*' | b'%' | b'~' | b'^' | b'>' => Some(true),
+            _ => Some(false),
+        }
     }
 
     /// Go on in a comment or string.
@@ -440,14 +498,39 @@ impl<'a> CodeBytes<'a> {
                 self.previous = Some(b'{');
                 (2, true)
             }
-            Mode::Template => (1, byte == b'`'),
-            Mode::Raw { .. } | Mode::TripleQuoted { .. } => (1, false),
+            Mode::Template if byte == b'`' => {
+                self.previous = Some(b'`');
+                (1, true)
+            }
+            Mode::Template | Mode::Raw { .. } | Mode::TripleQuoted { .. } => (1, false),
         };
         if ends {
             self.mode = Mode::Code;
         }
         self.advance(length);
     }
+}
+
+/// The last line of the directive on `line`. In C, a backslash at the end of a line continues it.
+pub(super) fn directive_end(lines: &[&str], line: usize, language: Language) -> usize {
+    if language == Language::CSharp {
+        return line;
+    }
+    let continued = lines
+        .iter()
+        .skip(line)
+        .take_while(|text| text.ends_with('\\'))
+        .count();
+    line.saturating_add(continued)
+}
+
+/// What a byte belongs to.
+pub(super) enum Part<'a> {
+    Code,
+    /// The `#` of the directive with this name.
+    Directive(&'a str),
+    /// The rest of a directive.
+    DirectiveText,
 }
 
 /// The preprocessor directives of a stretch of code. Their text is not code, and what is between
@@ -471,6 +554,20 @@ impl Directives {
         }
     }
 
+    /// What `found`, the next byte of `code`, belongs to.
+    pub(super) fn part<'a>(&mut self, code: &CodeBytes<'a>, found: CodeByte) -> Part<'a> {
+        let is_first = found.line != self.previous_line;
+        self.previous_line = found.line;
+        if self.end.is_some_and(|end| found.line <= end) {
+            return Part::DirectiveText;
+        }
+        let Some((name, end)) = code.directive_at(found).filter(|_| is_first) else {
+            return Part::Code;
+        };
+        self.end = Some(end);
+        Part::Directive(name)
+    }
+
     /// Whether `found`, the next byte of `code`, belongs to a directive. `depth` is the number of
     /// open brackets before it.
     ///
@@ -482,15 +579,11 @@ impl Directives {
         found: CodeByte,
         depth: usize,
     ) -> Result<bool, String> {
-        let is_first = found.line != self.previous_line;
-        self.previous_line = found.line;
-        if self.end.is_some_and(|end| found.line <= end) {
-            return Ok(true);
-        }
-        let Some((name, end)) = code.directive_at(found).filter(|_| is_first) else {
-            return Ok(false);
+        let name = match self.part(code, found) {
+            Part::Code => return Ok(false),
+            Part::DirectiveText => return Ok(true),
+            Part::Directive(name) => name,
         };
-        self.end = Some(end);
         let is_clear = match name {
             "if" | "ifdef" | "ifndef" => {
                 self.depths_at_if.push(depth);
@@ -505,10 +598,6 @@ impl Directives {
         } else {
             Err(split_by_directive(found.line))
         }
-    }
-
-    pub(super) fn has_read_any(&self) -> bool {
-        self.end.is_some()
     }
 
     /// Refuse a bracket on `line` if it is in a branch that began after the start.
@@ -526,6 +615,10 @@ fn split_by_directive(line: usize) -> String {
         "a preprocessor condition splits the block at line {}",
         line.saturating_add(1)
     )
+}
+
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
 /// `r"…"`, `r#"…"#` and the same with the prefix `b` or `c`.
@@ -578,6 +671,42 @@ fn rust_char_literal(token: &str) -> Option<usize> {
     };
     // The opening quote is not in `after`, and the closing one belongs to the literal.
     Some(close.saturating_add(2))
+}
+
+/// Whether the `/` at the start of `rest` would hide a bracket or quote from the code around it if
+/// it started a regular expression.
+fn changes_as_regex(rest: &[u8]) -> bool {
+    let Some(length) = regex_literal(rest) else {
+        return false;
+    };
+    let text = rest.get(1..length.saturating_sub(1)).unwrap_or_default();
+    // `/>` ends a tag, and a second `/` that starts a comment ends no regular expression.
+    !text.starts_with(b">") && !matches!(rest.get(length), Some(b'/' | b'*')) && !is_balanced(text)
+}
+
+/// Whether all brackets and strings that `text` opens or closes are complete in it.
+fn is_balanced(text: &[u8]) -> bool {
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut bytes = text.iter();
+    while let Some(&byte) = bytes.next() {
+        match (byte, quote) {
+            (b'\\', Some(_)) => {
+                bytes.next();
+            }
+            (_, Some(open)) if byte == open => quote = None,
+            (b'"' | b'\'' | b'`', None) => quote = Some(byte),
+            (b'(' | b'[' | b'{', None) => depth = depth.saturating_add(1),
+            (b')' | b']' | b'}', None) => {
+                let Some(outer) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = outer;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && quote.is_none()
 }
 
 /// The length of a regular expression without its flags, `None` if it does not end on the line.

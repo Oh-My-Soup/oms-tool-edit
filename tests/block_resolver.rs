@@ -168,6 +168,82 @@ fn a_block_that_the_preprocessor_splits_is_refused() {
     }
 }
 
+#[test]
+fn a_hash_in_an_unknown_file_is_no_directive() {
+    let css = "@media print {\n  #error {\n    color: red;\n  }\n  .b {\n  }\n}\n";
+    for path in ["a.html", "a.pcss"] {
+        assert_eq!(block(path, css, 1), (1, 7));
+        assert_eq!(block(path, css, 2), (2, 4));
+    }
+    for path in [".bashrc", "PKGBUILD", "bin/deploy"] {
+        for comment in ["# if the user is root", "# else we stop"] {
+            let shell = format!("f() {{\n  {comment}\n  g\n}}\n");
+            assert_eq!(block(path, &shell, 1), (1, 4), "{shell}");
+        }
+    }
+}
+
+#[test]
+fn a_directive_is_no_header_of_the_next_line() {
+    let text = "#ifdef A\n  if (x) {\n  }\n#endif\n";
+    for path in ["a.c", "a.mm", "a.m", "a.glsl", "a.hlsl", "a.cu", "a.inl"] {
+        refused(path, text, 1);
+        assert_eq!(block(path, text, 2), (2, 3));
+    }
+    refused("a.c", "#pragma a \\\n  b\nint f() {\n}\n", 1);
+    refused("a.cs", "#region C:\\\nvoid F() {\n}\n#endregion\n", 1);
+}
+
+#[test]
+fn objective_c_declarations_go_on_to_their_end() {
+    let text = "// Note.\n@implementation A\n- (void)f {\n}\n@end\nint g() {\n}\n";
+    for line in [1, 2, 5] {
+        assert!(refused("a.m", text, line).contains("`@end` closes it"));
+    }
+    assert_eq!(block("a.m", text, 3), (3, 4));
+}
+
+#[test]
+fn a_clause_after_other_branches_is_found() {
+    let both = "#if A\nif (a) {\n}\n#else\nif (b) {\n}\n#endif\nelse {\n}\n";
+    refused("a.c", both, 2);
+    refused("a.c", both, 5);
+    for text in [
+        "if (a) {\n}\n#elif B\n#if C\nf();\n#endif\n#else\ng();\n#endif\nelse {\n}\n",
+        "if (a) {\n}\n#if A\nf();\n#else\nelse {\n}\n#endif\n",
+        "if (a) {\n}\n#if A\nf();\n#endif\nelse {\n}\n",
+    ] {
+        refused("a.c", text, 1);
+    }
+    for text in [
+        "if (a) {\n}\n#else\nif (b) {\n}\nelse {\n}\n#endif\ng();\n",
+        "if (a) {\n}\n#if A\nf();\n#else\ng();\n#endif\nh();\n",
+        "if (a) {\n}\n#endif\ng();\nif (b) {\n}\nelse {\n}\n",
+    ] {
+        assert_eq!(block("a.c", text, 1), (1, 2), "{text}");
+    }
+}
+
+#[test]
+fn the_text_of_a_directive_is_not_code() {
+    let path = "void F() {\n#region C:\\tmp\\\n  if (a) {\n#endregion\n  }\n  g();\n}\n";
+    assert_eq!(block("a.cs", path, 1), (1, 7));
+    let quote = "class A {\n#region Don't touch\n#endregion\n}\n";
+    assert_eq!(block("a.cs", quote, 1), (1, 4));
+    for directive in [
+        "#error Can't {",
+        "#warning Don't \\\n{",
+        "#pragma mark Don't",
+    ] {
+        let text = format!("int f() {{\n{directive}\n}}\nint g() {{\n}}\n");
+        let end = u32::try_from(directive.lines().count()).unwrap() + 2;
+        assert_eq!(block("a.c", &text, 1), (1, end), "{text}");
+    }
+    // The comment goes on after the directive.
+    let comment = "int f() {\n#pragma once /* {\n{ */\n}\n";
+    assert_eq!(block("a.c", comment, 1), (1, 4));
+}
+
 /// Where the block that starts on line 1 ends in every build, with one entry for each choice of
 /// the branches. `lines` are single brackets and directives.
 fn ends_in_every_build(lines: &[&str]) -> Vec<Option<usize>> {
@@ -294,6 +370,138 @@ fn a_block_with_preprocessor_branches_ends_at_the_same_line_in_every_build() {
         }
     }
     assert!(resolved > 1000 && refused > 1000, "{resolved} {refused}");
+}
+
+#[test]
+fn slashes_in_the_text_of_markup_are_no_comment() {
+    let hidden = "class A {\n  render() {\n    return <p>{c && <a>https://x.com</a>}</p>;\n  }\n  other() {\n  }\n}\n";
+    refused("a.tsx", hidden, 2);
+    refused("a.tsx", &hidden.replace("https:", ""), 2);
+    for body in [
+        "return <a>https://x.com</a>;",
+        "return a; // it's {",
+        "return { a: 1, // it's {\n};",
+    ] {
+        let text = format!("function f() {{\n{body}\n}}\nfunction g() {{\n}}\n");
+        let end = u32::try_from(body.lines().count()).unwrap() + 2;
+        assert_eq!(block("a.tsx", &text, 1), (1, end), "{text}");
+    }
+}
+
+#[test]
+fn a_regular_expression_is_told_from_a_division() {
+    let regex = "function f() {\n  if (a) /}/.test(b);\n  h();\n}\n";
+    assert_eq!(block("a.js", regex, 1), (1, 4));
+    for body in [
+        "if (x) /re/.test(y);",
+        "while (g(a)) /[{]'/.test(b);",
+        "const r = (a + b) / c / d;",
+        "const r = g(a) / h({ b: '}' }) / 2;",
+        "const r = g(a) / 2; // it's {",
+        "const r = q.if(a) / g('/{');",
+        "const r = `<td>${(a) / 100}</td>`;",
+        "const r = `${a}` / g('/{');",
+        "const r = { a: 1 } / 2; // it's {",
+        "return <p>{a}/{t(\"b\")}</p>;",
+        "return a ? <A x={a} /> : <B y={b} />;",
+    ] {
+        let text = format!("function f() {{\n  {body}\n}}\nfunction g() {{\n}}\n");
+        assert_eq!(block("a.tsx", &text, 1), (1, 3), "{text}");
+    }
+    for body in ["{}\n  /}/.test(b);", "{}\n  /'/.test(b);"] {
+        let text = format!("function f() {{\n  {body}\n}}\n");
+        assert!(refused("a.js", &text, 1).contains("line 3 can start a regular expression"));
+    }
+}
+
+#[test]
+fn a_do_block_goes_on_to_its_condition() {
+    for (path, text, end) in [
+        ("a.c", "do {\n  f();\n}\nwhile (x);\ng();\n", 4),
+        ("a.c", "do {\n  f();\n} while (x);\ng();\n", 3),
+        ("a.c", "do\n{\n} while (a &&\n  b)\n  ;\ng();\n", 5),
+        (
+            "a.c",
+            "#define F(x) do { \\\n  g(x); \\\n} while (0)\nint h() {\n}\n",
+            3,
+        ),
+        ("a.c", "/* do */ if (a) {\n}\nwhile (x) {\n}\n", 2),
+        ("a.js", "do {\n}\nwhile (x)\n;[1].map(f)\n", 3),
+        ("a.kt", "do {\n}\nwhile (x)\nf()\n", 3),
+        ("a.pl", "do {\n} while $x;\n", 2),
+        ("a.swift", "do {\n}\nwhile x {\n}\n", 2),
+    ] {
+        assert_eq!(block(path, text, 1), (1, end), "{path}\n{text}");
+    }
+    refused("a.pl", "do {\n}\nwhile ($x);\n", 1);
+    let branches = "do {\n}\n#if A\nwhile (x);\n#else\nwhile (y);\n#endif\n";
+    refused("a.c", branches, 1);
+    let outer = "if (a)\n  do {\n  } while (x);\nelse {\n}\n";
+    refused("a.c", outer, 2);
+}
+
+#[test]
+fn ordinary_blocks_of_every_language_family_resolve() {
+    for (path, text, line, span) in [
+        (
+            "a.rs",
+            "fn f(a: u8) -> u8 {\n    if a / 2 > 1 {\n        g();\n    }\n    a\n}\nfn h() {\n}\n",
+            1,
+            (1, 6),
+        ),
+        (
+            "a.ts",
+            "class A {\n  f(a: string): void {\n    g(a);\n  }\n  h() {\n  }\n}\n",
+            2,
+            (2, 4),
+        ),
+        ("a.go", "func f() {\n\tfor {\n\t}\n}\n", 1, (1, 4)),
+        (
+            "a.c",
+            "int f(void)\n{\n#ifdef A\n  g();\n#endif\n}\n",
+            1,
+            (1, 6),
+        ),
+        (
+            "a.m",
+            "- (void)f {\n  [self g:@\"}\"];\n}\n@end\n",
+            1,
+            (1, 3),
+        ),
+        ("a.frag", "#version 300 es\nvoid main() {\n}\n", 2, (2, 3)),
+        (
+            "a.cs",
+            "void F()\n{\n#region A\n  G();\n#endregion\n}\n",
+            1,
+            (1, 6),
+        ),
+        ("a.java", "@Override\nvoid f() {\n  g();\n}\n", 1, (1, 4)),
+        ("a.kt", "fun f(a: Int) {\n  g()\n}\n", 1, (1, 3)),
+        ("a.swift", "do {\n  try f()\n} catch {\n}\ng()\n", 1, (1, 4)),
+        ("a.php", "function f($a) {\n  # it's\n}\n", 1, (1, 3)),
+        ("a.css", "#error {\n  color: red;\n}\n", 1, (1, 3)),
+        (
+            "a.scss",
+            ".a {\n  #b {\n  }\n  // it's\n}\n.c {\n}\n",
+            1,
+            (1, 5),
+        ),
+        ("a.zig", "fn f() void {\n    g();\n}\n", 1, (1, 3)),
+        ("a.sh", "f() {\n  # if it's\n  g \"$1\"\n}\n", 1, (1, 4)),
+        ("a.tf", "resource \"a\" \"b\" {\n  c = 1\n}\n", 1, (1, 3)),
+        (
+            "a.proto",
+            "message A {\n  string b = 1; // it's\n}\n",
+            1,
+            (1, 3),
+        ),
+        ("a.json", "{\n  \"a\": {\n    \"b\": 1\n  }\n}\n", 2, (2, 4)),
+        ("a.py", "def f():\n    g()\nh()\n", 1, (1, 2)),
+        ("a.yml", "a:\n  b: 1\nc: 2\n", 1, (1, 2)),
+        ("a.md", "# A\nb\n# B\n", 1, (1, 2)),
+    ] {
+        assert_eq!(block(path, text, line), span, "{path}\n{text}");
+    }
 }
 
 #[test]
