@@ -2,7 +2,7 @@
 
 use super::{
     annotations::skip_leading_annotations,
-    code::{CodeByte, CodeBytes, Directives},
+    code::{CodeByte, CodeBytes, Directives, Part, directive_end},
     language::Language,
     leading_indent,
 };
@@ -33,51 +33,85 @@ pub(super) fn resolve_brace_block(
     language: Language,
 ) -> Result<BlockSpan, String> {
     let (mut line, mut col) = skip_leading_annotations(lines, start_idx, language)?;
+    if language == Language::CFamily
+        && [start_idx, line]
+            .iter()
+            .any(|&index| lines.get(index).is_some_and(|text| is_end_delimited(text)))
+    {
+        return Err("`@end` closes it and not a brace".to_owned());
+    }
     let mut can_have_catch = false;
     loop {
         let block = scan_block(lines, line, col, language)?;
-        let span = BlockSpan {
+        let span_to = |close: CodeByte| BlockSpan {
             start: line_number(start_idx),
-            end: line_number(block.close.line),
+            end: line_number(close.line),
             kind: block.kind,
         };
         if block.kind != "brace_block" {
-            return Ok(span);
+            return Ok(span_to(block.close));
         }
         // `catch` and `finally` can also be the names of methods.
         can_have_catch =
             can_have_catch || header_has_word(lines, (line, col), block.open, &["try", "do"]);
-        let after = CodeBytes::new(
-            lines,
-            language,
-            block.close.line,
-            block.close.col.saturating_add(1),
-        );
-        if let Some(next) = find_continuation_clause(lines, after.clone(), can_have_catch) {
+        let mut clauses: &[&str] = if can_have_catch {
+            &["else", "catch", "finally"]
+        } else {
+            &["else"]
+        };
+        let code_after = |close: CodeByte| {
+            CodeBytes::new(lines, language, close.line, close.col.saturating_add(1))
+        };
+        let mut close = block.close;
+        let mut after = code_after(close);
+        if block.is_do {
+            if let Some(clause) = find_continuation_clause(lines, after.clone(), &["while"]) {
+                close = end_of_do_loop(lines, close, clause, language)?;
+                after = code_after(close);
+            } else {
+                clauses = &["while"];
+            }
+        }
+        if let Some(next) = find_continuation_clause(lines, after.clone(), clauses) {
+            if block.is_do {
+                return Err(format!(
+                    "the clause on line {} can belong to a statement around the loop",
+                    line_number(next.line)
+                ));
+            }
             line = next.line;
             col = next.col;
             continue;
         }
-        if has_clause_after_directive(lines, after.clone(), block.close.line, can_have_catch) {
+        if has_clause_after_directive(lines, after.clone(), close.line, clauses) {
             return Err(format!(
                 "a preprocessor condition after line {} splits it from its next clause",
-                line_number(block.close.line)
+                line_number(close.line)
             ));
         }
-        if opens_another_block(after, block.close.line)? {
+        if opens_another_block(after, close.line)? {
             return Err(format!(
                 "its last line {} opens another block",
-                line_number(block.close.line)
+                line_number(close.line)
             ));
         }
-        return Ok(span);
+        return Ok(span_to(close));
     }
+}
+
+/// Whether `text` starts or ends a declaration of Objective-C that goes on to its `@end`.
+fn is_end_delimited(text: &str) -> bool {
+    ["@interface", "@implementation", "@protocol", "@end"]
+        .iter()
+        .any(|word| starts_with_token(text.trim_start(), word))
 }
 
 struct Block {
     open: CodeByte,
     close: CodeByte,
     kind: &'static str,
+    /// Whether a `while` with the condition of the loop comes after the block.
+    is_do: bool,
 }
 
 /// Find the block that the statement at `(start_line, start_col)` opens, and its end.
@@ -137,6 +171,9 @@ fn scan_block(
                         open: found,
                         close: last,
                         kind: "brace_block",
+                        // Swift has `do` without a loop.
+                        is_do: language != Language::Swift
+                            && previous.is_some_and(|last| ends_with_do(lines, last)),
                     });
                 }
             }
@@ -148,6 +185,7 @@ fn scan_block(
                         open: found,
                         close: last,
                         kind: "bracket_block",
+                        is_do: false,
                     });
                 }
             }
@@ -178,11 +216,9 @@ fn expect_same_statement(
     if found.after_blank_line {
         return ended();
     }
-    if text(start_line).trim_start().starts_with('#')
-        && matches!(language, Language::CFamily | Language::CSharp)
-    {
+    if text(start_line).trim_start().starts_with('#') && language.has_preprocessor() {
         // A preprocessor directive ends with its line.
-        return if text(previous.line).ends_with('\\') {
+        return if found.line <= directive_end(lines, start_line, language) {
             Ok(())
         } else {
             ended()
@@ -257,50 +293,146 @@ fn header_has_word(
         })
 }
 
-/// The `else`, `catch` or `finally` that follows a closed block, on its last line or as the next
-/// code after it.
+/// Whether the code up to its byte `last` ends with the word `do`.
+fn ends_with_do(lines: &[&str], last: CodeByte) -> bool {
+    lines
+        .get(last.line)
+        .and_then(|text| text.get(..=last.col))
+        .and_then(|text| text.strip_suffix("do"))
+        .is_some_and(|before| {
+            !before.ends_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$' | '.'))
+        })
+}
+
+/// The last byte of `while (…);`, whose `while` is `clause`, after a `do` block that ends at
+/// `close`.
+fn end_of_do_loop(
+    lines: &[&str],
+    close: CodeByte,
+    clause: CodeByte,
+    language: Language,
+) -> Result<CodeByte, String> {
+    let unclear = || {
+        Err(format!(
+            "the condition of its loop on line {} has no clear end",
+            line_number(clause.line)
+        ))
+    };
+    if language == Language::HashComments {
+        // Perl needs no parentheses, and in a shell the `while` can start another loop.
+        return if clause.line == close.line {
+            Ok(close)
+        } else {
+            unclear()
+        };
+    }
+    let mut code = CodeBytes::new(
+        lines,
+        language,
+        clause.line,
+        clause.col.saturating_add("while".len()),
+    );
+    if code.next()?.is_none_or(|found| found.byte != b'(') {
+        return unclear();
+    }
+    let end = code.matching(b'(', b')')?;
+    Ok(match code.next() {
+        // Elsewhere, a `;` on a later line can start the next statement.
+        Ok(Some(next)) if next.byte == b';' && language.ends_statements_with_semicolon() => next,
+        _ => end,
+    })
+}
+
+/// The one of `clauses` that follows a closed block, on its last line or as the next code after
+/// it.
 fn find_continuation_clause(
     lines: &[&str],
     mut after: CodeBytes<'_>,
-    can_have_catch: bool,
+    clauses: &[&str],
 ) -> Option<CodeByte> {
     // An error in the code after the block does not make the block wrong.
     let next = after.next().ok()??;
-    let rest = lines.get(next.line)?.get(next.col..)?;
-    starts_with_clause(rest, can_have_catch).then_some(next)
+    starts_with_clause(lines, next, clauses).then_some(next)
 }
 
-fn starts_with_clause(text: &str, can_have_catch: bool) -> bool {
-    let keywords: &[&str] = if can_have_catch {
-        &["else", "catch", "finally"]
-    } else {
-        &["else"]
-    };
-    keywords
-        .iter()
-        .any(|keyword| starts_with_token(text, keyword))
+fn starts_with_clause(lines: &[&str], found: CodeByte, clauses: &[&str]) -> bool {
+    lines
+        .get(found.line)
+        .and_then(|text| text.get(found.col..))
+        .is_some_and(|rest| clauses.iter().any(|clause| starts_with_token(rest, clause)))
 }
 
-/// Whether only directives are between the block and a clause that belongs to it, so that the
-/// clause is not there in every build.
+/// An `#if` after a block. Its fields say where, in some build, the next code after the block can
+/// be.
+struct Conditional {
+    at_branch_start: bool,
+    /// At the end of a branch that was read.
+    at_branch_end: bool,
+    has_else: bool,
+}
+
+/// Whether in some build one of `clauses` is the next code after the block, with directives
+/// between them.
 fn has_clause_after_directive(
     lines: &[&str],
     mut after: CodeBytes<'_>,
     close_line: usize,
-    can_have_catch: bool,
+    clauses: &[&str],
 ) -> bool {
     let mut directives = Directives::after(close_line);
-    while let Ok(Some(found)) = after.next() {
-        // An error says that the block itself is in a branch, which is fine here.
-        if !directives.read(&after, found, 0).unwrap_or(true) {
-            return directives.has_read_any()
-                && lines
-                    .get(found.line)
-                    .and_then(|text| text.get(found.col..))
-                    .is_some_and(|rest| starts_with_clause(rest, can_have_catch));
+    let mut conditionals: Vec<Conditional> = Vec::new();
+    // Whether, in some build, no code is between the block and the cursor.
+    let mut is_next = true;
+    loop {
+        let found = match after.next() {
+            Ok(Some(found)) => found,
+            Ok(None) => return false,
+            // A clause can come after the branch that cannot be read.
+            Err(_) => return !conditionals.is_empty(),
+        };
+        match directives.part(&after, found) {
+            Part::Code => {
+                if is_next && starts_with_clause(lines, found, clauses) {
+                    return true;
+                }
+                is_next = false;
+            }
+            Part::Directive("if" | "ifdef" | "ifndef") => conditionals.push(Conditional {
+                at_branch_start: is_next,
+                at_branch_end: false,
+                has_else: false,
+            }),
+            Part::Directive(name @ ("else" | "elif" | "elifdef" | "elifndef")) => {
+                if let Some(conditional) = conditionals.last_mut() {
+                    conditional.at_branch_end |= is_next;
+                    conditional.has_else |= name == "else";
+                    is_next = conditional.at_branch_start;
+                } else {
+                    // It ends the branch of the block, which goes on after the `#endif`.
+                    conditionals.push(Conditional {
+                        at_branch_start: false,
+                        at_branch_end: is_next,
+                        has_else: true,
+                    });
+                    is_next = false;
+                }
+            }
+            Part::Directive("endif") => {
+                if let Some(conditional) = conditionals.pop() {
+                    is_next |= conditional.at_branch_end
+                        || (conditional.at_branch_start && !conditional.has_else);
+                }
+            }
+            Part::Directive(_) | Part::DirectiveText => {}
+        }
+        if !is_next
+            && !conditionals
+                .iter()
+                .any(|conditional| conditional.at_branch_start || conditional.at_branch_end)
+        {
+            return false;
         }
     }
-    false
 }
 
 /// Whether the rest of `line` opens a block or list that it does not close. The end of that one
