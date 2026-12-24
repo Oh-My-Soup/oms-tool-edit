@@ -636,3 +636,138 @@ async fn tags_and_lines_are_those_of_the_read_tool() {
         assert!(error.contains(&count), "{content:?}: {error}");
     }
 }
+
+#[tokio::test]
+async fn block_edits_require_all_resolved_lines_to_be_seen() {
+    let source = "fn secret() {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+
+    // Replacing, cutting, or pasting over a multi-line block when only line 1 was seen must fail.
+    for patch in [
+        "[lib.rs#{lib.rs}]\nPUT 1*:\n+fn secret() {}\n",
+        "[lib.rs#{lib.rs}]\nCUT 1*\n",
+        "[lib.rs#{lib.rs}]\nCUT 1* @leaked\n",
+        "[src.txt#{src.txt}]\nCUT 1.=1 @saved\n[lib.rs#{lib.rs}]\nPUT 1* @saved\n",
+        "[lib.rs#{lib.rs}]\nPUT >1*:\n+fn after() {}\n",
+    ] {
+        let files = MemoryFiles::new(&[("lib.rs", source), ("src.txt", "replacement\n")]);
+        let store = EditStore::new();
+        store.record_read("lib.rs", source, Some(&[1]));
+        store.record_read("src.txt", "replacement\n", None);
+
+        let error = apply(&files, &store, patch).await.unwrap_err();
+        assert!(error.starts_with("UnseenLines"), "{patch}: {error}");
+        assert_eq!(files.text("lib.rs").unwrap(), source);
+        assert!(store.start_clipboard_batch().named.is_empty());
+    }
+
+    // Inserting after a block when only the closing line was seen (opener unseen) must also fail.
+    let files = MemoryFiles::new(&[("lib.rs", source)]);
+    let store = EditStore::new();
+    store.record_read("lib.rs", source, Some(&[5]));
+    let error = apply(
+        &files,
+        &store,
+        "[lib.rs#{lib.rs}]\nPUT >1*:\n+fn after() {}\n",
+    )
+    .await
+    .unwrap_err();
+    assert!(error.starts_with("UnseenLines"), "{error}");
+    assert_eq!(files.text("lib.rs").unwrap(), source);
+
+    // Once the rejection reveals the remaining lines of the block, retrying succeeds.
+    let files = MemoryFiles::new(&[("lib.rs", source)]);
+    let store = EditStore::new();
+    store.record_read("lib.rs", source, Some(&[1]));
+    let patch = "[lib.rs#{lib.rs}]\nPUT 1*:\n+fn secret() {}\n";
+    let error = apply(&files, &store, patch).await.unwrap_err();
+    assert!(error.starts_with("UnseenLines"), "{error}");
+    assert_eq!(files.text("lib.rs").unwrap(), source);
+
+    apply(&files, &store, patch).await.unwrap();
+    assert_eq!(files.text("lib.rs").unwrap(), "fn secret() {}\n");
+
+    // A block larger than the reveal cap still refuses a blind retry until every line is seen.
+    let body = (1..=50)
+        .map(|idx| format!("    let v{idx} = {idx};\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    let long_block = format!("fn huge() {{\n{body}}}\n");
+    let files = MemoryFiles::new(&[("huge.rs", &long_block)]);
+    let store = EditStore::new();
+    store.record_read("huge.rs", &long_block, Some(&[1]));
+    let cut_patch = "[huge.rs#{huge.rs}]\nCUT 1*\n";
+
+    let first_err = apply(&files, &store, cut_patch).await.unwrap_err();
+    assert!(first_err.starts_with("UnseenLines"), "{first_err}");
+    let second_err = apply(&files, &store, cut_patch).await.unwrap_err();
+    assert!(second_err.starts_with("UnseenLines"), "{second_err}");
+    assert_eq!(files.text("huge.rs").unwrap(), long_block);
+
+    apply(&files, &store, cut_patch).await.unwrap();
+    assert_eq!(files.text("huge.rs").unwrap(), "");
+}
+
+#[tokio::test]
+async fn header_only_probe_does_not_bypass_seen_lines_provenance() {
+    let source = "alpha\nbeta\ngamma\ndelta\nepsilon\n";
+    let files = MemoryFiles::new(&[("target.rs", source)]);
+    let store = EditStore::new();
+
+    // Probing an unread file with a header-only section returns its live tag without displaying lines.
+    let probe_err = apply(&files, &store, "[target.rs#0000]\n")
+        .await
+        .unwrap_err();
+    assert!(probe_err.starts_with("HeaderOnly"), "{probe_err}");
+    let actual_tag = file_hash(source);
+    assert!(
+        probe_err.contains(&format!("[target.rs#{actual_tag}]")),
+        "{probe_err}"
+    );
+
+    // Using that tag to blindly edit an unseen line must be refused with UnseenLines.
+    let edit_line_3 = format!("[target.rs#{actual_tag}]\nPUT 3.=3:\n+GAMMA\n");
+    let error = apply(&files, &store, &edit_line_3).await.unwrap_err();
+    assert!(error.starts_with("UnseenLines"), "{error}");
+    assert_eq!(files.text("target.rs").unwrap(), source);
+
+    // Lines outside the revealed context window remain unseen, while revealed line 3 can be edited.
+    let edit_line_5 = format!("[target.rs#{actual_tag}]\nPUT 5.=5:\n+EPSILON\n");
+    let still_unseen = apply(&files, &store, &edit_line_5).await.unwrap_err();
+    assert!(still_unseen.starts_with("UnseenLines"), "{still_unseen}");
+
+    apply(&files, &store, &edit_line_3).await.unwrap();
+    assert_eq!(
+        files.text("target.rs").unwrap(),
+        "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+    );
+
+    // Probing a partially read file preserves its previously seen lines without exposing unseen ones.
+    let files = MemoryFiles::new(&[("partial.rs", source)]);
+    let store = EditStore::new();
+    store.record_read("partial.rs", source, Some(&[1]));
+    let probe_err = apply(&files, &store, "[partial.rs#0000]\n")
+        .await
+        .unwrap_err();
+    assert!(probe_err.starts_with("HeaderOnly"), "{probe_err}");
+
+    let unseen_err = apply(
+        &files,
+        &store,
+        &format!("[partial.rs#{actual_tag}]\nPUT 5.=5:\n+EPSILON\n"),
+    )
+    .await
+    .unwrap_err();
+    assert!(unseen_err.starts_with("UnseenLines"), "{unseen_err}");
+
+    apply(
+        &files,
+        &store,
+        &format!("[partial.rs#{actual_tag}]\nPUT 1.=1:\n+ALPHA\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        files.text("partial.rs").unwrap(),
+        "ALPHA\nbeta\ngamma\ndelta\nepsilon\n"
+    );
+}

@@ -235,26 +235,25 @@ impl FileEdits {
             )));
         }
 
-        let lf_text = self
-            .loaded
-            .as_ref()
-            .map_or("", |loaded| loaded.original.lf_text.as_str());
-        if let (Some(loaded), Some(seen)) = (&self.loaded, &self.prior_seen) {
-            check_seen_lines_provenance(
-                self.path.as_str(),
-                lf_text,
-                &loaded.original.tag,
-                &ops.edits,
-                seen,
-                store,
-            )?;
-        }
-
         self.has_put_edits |= ops.edits.iter().any(is_not_cut);
         self.file_ops.extend(ops.file_ops);
         validate_file_ops(&self.file_ops, self.has_put_edits)?;
 
+        let lf_text = self
+            .loaded
+            .as_ref()
+            .map_or("", |loaded| loaded.original.lf_text.as_str());
         let (edits, resolutions) = resolve_block_edits(self.path.as_str(), lf_text, ops.edits)?;
+        if let (Some(loaded), Some(seen)) = (&self.loaded, &self.prior_seen) {
+            check_seen_lines_provenance(
+                self.path.as_str(),
+                &loaded.original,
+                &edits,
+                &resolutions,
+                seen,
+                store,
+            )?;
+        }
         for edit in &edits {
             self.claimed.claim(edit)?;
         }
@@ -502,7 +501,7 @@ async fn handle_header_only(
 ) -> PatchExecError {
     match load_utf8_file(rel, backend).await {
         Ok(LoadedFile { original, .. }) => {
-            store.record_snapshot(rel.as_str(), &original.lf_text, None);
+            store.record_snapshot(rel.as_str(), &original.lf_text, Some(BTreeSet::new()));
             PatchExecError::Edit(EditError::rejected(
                 Rejection::HeaderOnly,
                 format!(
