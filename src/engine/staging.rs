@@ -10,6 +10,7 @@ use oms_contracts::RelativeResourcePath;
 use super::{
     BackendError, FileBackend, MAX_EDIT_FILE_BYTES, PatchExecError,
     backend::map_backend_error,
+    move_order::{is_in_the_way, is_strict_ancestor},
     provenance::{build_tag_mismatch_error, carry_seen_lines, check_seen_lines_provenance},
 };
 use crate::{
@@ -97,6 +98,15 @@ pub(super) async fn stage_patch(
         sections.push((path, section, ops));
     }
 
+    // Sections that carry `REM` or `MV` may vacate a regular file so a `#NEW` file can be created
+    // beneath that path; defer disk existence probes for those `#NEW` paths until `vacated` is
+    // finalized so real filesystems do not fail staging with `ENOTDIR`.
+    let maybe_vacated: Vec<RelativeResourcePath> = sections
+        .iter()
+        .filter(|(_, _, ops)| !ops.file_ops.is_empty())
+        .map(|(path, _, _)| path.clone())
+        .collect();
+
     // Registers go from section to section in the order of the patch, also between sections of
     // different files, so everything that reads or fills them happens in this loop.
     let mut clipboard = store.start_clipboard_batch();
@@ -107,7 +117,13 @@ pub(super) async fn stage_patch(
         let index = if let Some(&index) = index_by_path.get(path.as_str()) {
             index
         } else {
-            let file = FileEdits::open(path, &section, &mut budget, backend, store).await?;
+            let defer_new_check = section.tag == SectionTag::NewFile
+                && maybe_vacated
+                    .iter()
+                    .any(|candidate| is_strict_ancestor(candidate, &path));
+            let file =
+                FileEdits::open(path, &section, defer_new_check, &mut budget, backend, store)
+                    .await?;
             index_by_path.insert(file.path.as_str().to_owned(), files.len());
             files.push(file);
             files.len().saturating_sub(1)
@@ -122,12 +138,23 @@ pub(super) async fn stage_patch(
     let vacated = check_destinations(&files)?;
     let mut staged = Vec::with_capacity(files.len());
     for file in files {
+        if file.deferred_new_file_check
+            && !vacated
+                .iter()
+                .any(|vacated_path| is_strict_ancestor(vacated_path, &file.path))
+        {
+            refuse_existing_new_file(&file.path, backend).await?;
+        }
         let file = file.render()?;
         if let Some(target) = &file.target {
             if !file.is_move() && !file.content_changes() {
                 return Err(record_and_reject_noop(file.path.as_str(), raw_patch, store).into());
             }
-            if file.is_move() && !vacated.contains(target.path.as_str()) {
+            if file.is_move()
+                && !vacated
+                    .iter()
+                    .any(|vacated_path| is_in_the_way(vacated_path, &target.path))
+            {
                 refuse_existing_destination(&file.path, &target.path, backend).await?;
             }
         }
@@ -145,6 +172,7 @@ struct FileEdits {
     path: RelativeResourcePath,
     /// `None` for a new file.
     loaded: Option<LoadedFile>,
+    deferred_new_file_check: bool,
     prior_seen: Option<Arc<BTreeSet<u32>>>,
     line_edits: Vec<Edit>,
     claimed: ClaimedLines,
@@ -158,28 +186,20 @@ impl FileEdits {
     async fn open(
         path: RelativeResourcePath,
         section: &PatchSection,
+        defer_new_file_check: bool,
         budget: &mut ByteBudget,
         backend: &dyn FileBackend,
         store: &EditStore,
     ) -> Result<Self, PatchExecError> {
-        let (loaded, prior_seen) = match &section.tag {
-            SectionTag::NewFile => match load_utf8_file(&path, backend).await {
-                Ok(existing) => {
-                    return Err(EditError::rejected(
-                        Rejection::AlreadyExists,
-                        format!(
-                            "File `{}` already exists ({}). Read it and edit using its 4-hex tag instead of `#NEW`.",
-                            path.as_str(),
-                            format_hashline_header(path.as_str(), &existing.original.tag)
-                        ),
-                    )
-                    .into());
+        let (loaded, prior_seen, deferred_new_file_check) = match &section.tag {
+            SectionTag::NewFile => {
+                if defer_new_file_check {
+                    (None, None, true)
+                } else {
+                    refuse_existing_new_file(&path, backend).await?;
+                    (None, None, false)
                 }
-                Err(PatchExecError::Edit(err)) if err.kind == Rejection::FileNotFound => {
-                    (None, None)
-                }
-                Err(other) => return Err(other),
-            },
+            }
             SectionTag::Hash(expected_tag) => {
                 let loaded = load_utf8_file(&path, backend).await?;
                 budget.spend(loaded.original.bytes.len())?;
@@ -200,12 +220,17 @@ impl FileEdits {
                     .into());
                 }
                 let known = store.by_hash(path.as_str(), expected_tag);
-                (Some(loaded), known.and_then(|known| known.seen_lines))
+                (
+                    Some(loaded),
+                    known.and_then(|known| known.seen_lines),
+                    false,
+                )
             }
         };
         Ok(Self {
             path,
             loaded,
+            deferred_new_file_check,
             prior_seen,
             line_edits: Vec::new(),
             claimed: ClaimedLines::default(),
@@ -384,19 +409,17 @@ impl ClaimedLines {
     }
 }
 
-/// Refuse two files that end at one path. Returns the paths that the patch leaves empty.
-fn check_destinations(files: &[FileEdits]) -> Result<HashSet<String>, EditError> {
-    let mut vacated = HashSet::new();
-    let mut claimed = HashSet::new();
+/// Refuse two files whose final paths collide (same path, or one is an ancestor directory of the
+/// other). Returns the existing paths that the patch leaves empty via `REM` or `MV`.
+fn check_destinations(files: &[FileEdits]) -> Result<Vec<RelativeResourcePath>, EditError> {
+    let mut vacated = Vec::new();
+    let mut claimed: HashSet<String> = HashSet::with_capacity(files.len());
     for file in files {
         let destination = file.destination()?;
         if destination.as_ref() != Some(&file.path) {
-            vacated.insert(file.path.as_str().to_owned());
+            vacated.push(file.path.clone());
         }
-        // A file that is edited in place needs no check here: a move to it finds it on disk.
-        let Some(destination) =
-            destination.filter(|_| file.loaded.is_none() || !file.file_ops.is_empty())
-        else {
+        let Some(destination) = destination else {
             continue;
         };
         if !claimed.insert(destination.as_str().to_owned()) {
@@ -409,7 +432,41 @@ fn check_destinations(files: &[FileEdits]) -> Result<HashSet<String>, EditError>
             ));
         }
     }
+
+    for dest in &claimed {
+        let mut parent = dest.as_str();
+        while let Some((ancestor, _)) = parent.rsplit_once('/') {
+            if claimed.contains(ancestor) {
+                return Err(EditError::rejected(
+                    Rejection::DestinationCollision,
+                    format!(
+                        "Conflicting destination paths `{ancestor}` and `{dest}` cannot coexist as both file and directory."
+                    ),
+                ));
+            }
+            parent = ancestor;
+        }
+    }
     Ok(vacated)
+}
+
+async fn refuse_existing_new_file(
+    path: &RelativeResourcePath,
+    backend: &dyn FileBackend,
+) -> Result<(), PatchExecError> {
+    match load_utf8_file(path, backend).await {
+        Ok(existing) => Err(EditError::rejected(
+            Rejection::AlreadyExists,
+            format!(
+                "File `{}` already exists ({}). Read it and edit using its 4-hex tag instead of `#NEW`.",
+                path.as_str(),
+                format_hashline_header(path.as_str(), &existing.original.tag)
+            ),
+        )
+        .into()),
+        Err(PatchExecError::Edit(err)) if err.kind == Rejection::FileNotFound => Ok(()),
+        Err(other) => Err(other),
+    }
 }
 
 async fn refuse_existing_destination(

@@ -50,6 +50,17 @@ pub trait FileBackend: Send + Sync {
         create_parents: bool,
         overwrite: bool,
     ) -> Result<(), BackendError>;
+
+    /// Remove an empty directory that this commit created during rollback.
+    ///
+    /// Backends backed by a hierarchical filesystem should override this so rolling back a
+    /// file-to-directory transition removes newly created empty directories before renaming the
+    /// original regular file back into place. Flat in-memory mocks and capability proxies without
+    /// directory removal inherit this no-op default.
+    async fn remove_empty_dir(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Production [`FileBackend`] routing 100% of reads, writes, renames, and deletes through

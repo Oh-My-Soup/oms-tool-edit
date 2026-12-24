@@ -1,17 +1,23 @@
 //! Writes a staged patch, and undoes the steps that were made if one of them fails.
 //!
-//! The order is: files whose path another file needs are parked, then moves, then writes and new
-//! files, then removals. A removal is the only step that cannot be undone completely, because a
-//! file that is written again gets new permissions, so it comes last.
+//! The order is: all operations that do not replace a regular file with a directory run first
+//! (exact-path parks, moves, in-place overwrites, and new files), then file-to-directory
+//! transitions (parking replaced regular files, moving/creating files beneath them while tracking
+//! created directories for rollback), then removals. A removal is the only step that cannot be
+//! undone completely, because a file that is written again gets new permissions, so it comes last.
+
+use std::collections::HashSet;
 
 use oms_contracts::RelativeResourcePath;
 use oms_sdk::SdkError;
 
 use super::{
-    FileBackend, PatchExecError,
+    BackendError, FileBackend, PatchExecError,
     backend::map_backend_error,
-    move_order::{MoveStep, PendingMove, is_in_the_way, parking_place, plan_moves},
-    staging::{OriginalFile, StagedFile, StagedTarget},
+    move_order::{
+        MoveStep, PendingMove, is_in_the_way, is_strict_ancestor, parking_place, plan_moves,
+    },
+    staging::{OriginalFile, StagedFile},
 };
 use crate::{
     error::{EditError, Rejection},
@@ -26,6 +32,7 @@ pub(super) async fn commit_files(
     let mut commit = Commit {
         backend,
         undo: Vec::new(),
+        created_dirs: HashSet::new(),
     };
     match commit.run(files).await {
         Ok(()) => Ok(()),
@@ -40,6 +47,8 @@ pub(super) async fn commit_files(
 enum Undo {
     /// Remove a file that was created.
     Remove(RelativeResourcePath),
+    /// Remove an empty directory that replaced a vacated regular file.
+    RemoveEmptyDir(RelativeResourcePath),
     /// Write the bytes back that were replaced.
     Overwrite(RelativeResourcePath, Vec<u8>),
     /// Write a file again that was removed.
@@ -53,39 +62,196 @@ enum Undo {
 struct Commit<'a> {
     backend: &'a dyn FileBackend,
     undo: Vec<Undo>,
+    /// Newly created ancestor directories already pushed onto `undo`, shallowest-first.
+    created_dirs: HashSet<String>,
 }
 
 impl Commit<'_> {
     async fn run(&mut self, files: &[StagedFile]) -> Result<(), PatchExecError> {
+        // Existing regular files vacated by this patch that must become directories for another
+        // target in the same patch (e.g. `REM a` + `a/b#NEW`, or `MV a -> a/a`).
+        let dir_replacing_sources: Vec<RelativeResourcePath> = files
+            .iter()
+            .filter(|file| {
+                file.original.is_some()
+                    && file.target.as_ref().map(|target| &target.path) != Some(&file.path)
+            })
+            .filter(|file| {
+                files
+                    .iter()
+                    .filter_map(|other| other.target.as_ref())
+                    .any(|target| is_strict_ancestor(&file.path, &target.path))
+            })
+            .map(|file| file.path.clone())
+            .collect();
+
+        let is_dir_dependent = |file: &StagedFile| {
+            file.target.as_ref().is_some_and(|target| {
+                dir_replacing_sources
+                    .iter()
+                    .any(|source| is_strict_ancestor(source, &target.path))
+            })
+        };
+
+        let phase1_targets: Vec<&RelativeResourcePath> = files
+            .iter()
+            .filter(|file| !is_dir_dependent(file))
+            .filter_map(|file| file.target.as_ref().map(|target| &target.path))
+            .collect();
+
+        // Partition removals into:
+        // - Phase 1 exact-path parks (blocking a non-dir-dependent target),
+        // - Phase 2 dir-replacing parks (blocking a dir-dependent descendant),
+        // - Unparked removals (executed in Phase 3).
         let mut removals = Vec::new();
+        let mut phase2_park_removals = Vec::new();
+        let mut unparked_removals = Vec::new();
         for file in files {
             let (Some(original), None) = (&file.original, &file.target) else {
                 continue;
             };
-            let is_needed = files
+            let blocks_phase1 = phase1_targets
                 .iter()
-                .filter_map(|other| other.target.as_ref())
-                .any(|target| is_in_the_way(&file.path, &target.path));
-            if is_needed {
+                .any(|target| is_in_the_way(&file.path, target));
+            if blocks_phase1 {
                 let parked = parking_place(&file.path)?;
                 self.expect_unchanged(&file.path, original).await?;
                 self.rename(&file.path, &parked).await?;
                 removals.push((parked, original));
+            } else if dir_replacing_sources
+                .iter()
+                .any(|source| source == &file.path)
+            {
+                phase2_park_removals.push((&file.path, original));
             } else {
-                removals.push((file.path.clone(), original));
+                unparked_removals.push((&file.path, original));
             }
         }
 
-        self.move_files(files).await?;
-
-        for file in files.iter().filter(|file| !file.is_move()) {
+        // Split moves into Phase 1 (do not create directories over vacated files) and Phase 2
+        // (target a path beneath a vacated regular file).
+        let mut phase1_moves = Vec::new();
+        let mut phase2_moves = Vec::new();
+        for (index, file) in files.iter().enumerate().filter(|(_, file)| file.is_move()) {
             let Some(target) = &file.target else {
                 continue;
             };
-            if let Some(original) = &file.original {
-                self.expect_unchanged(&target.path, original).await?;
-                self.overwrite(target, original).await?;
+            let pending = PendingMove {
+                index,
+                from: file.path.clone(),
+                to: target.path.clone(),
+            };
+            if is_dir_dependent(file) {
+                phase2_moves.push(pending);
             } else {
+                phase1_moves.push(pending);
+            }
+        }
+
+        // If a Phase 2 move's source path is needed by a Phase 1 target (e.g. `MV y -> x` while
+        // `MV x -> a/b`), park `x` aside now so Phase 1 can finish before any directory is created.
+        for pending in &mut phase2_moves {
+            if !phase1_targets
+                .iter()
+                .any(|target| is_in_the_way(&pending.from, target))
+            {
+                continue;
+            }
+            let Some(original) = files
+                .get(pending.index)
+                .and_then(|file| file.original.as_ref())
+            else {
+                continue;
+            };
+            let parked = parking_place(&pending.from)?;
+            self.expect_unchanged(&pending.from, original).await?;
+            self.rename(&pending.from, &parked).await?;
+            pending.from = parked;
+        }
+
+        // Phase 1: all moves, in-place overwrites, and new files that do not trigger a
+        // file-to-directory transition. Failures here roll back without leaving any directory.
+        self.move_files(files, phase1_moves, &[], None).await?;
+
+        for file in files.iter().filter(|file| !file.is_move()) {
+            let (Some(original), Some(target)) = (&file.original, &file.target) else {
+                continue;
+            };
+            self.expect_unchanged(&target.path, original).await?;
+            self.overwrite(&target.path, &target.bytes, &original.bytes)
+                .await?;
+        }
+
+        for file in files
+            .iter()
+            .filter(|file| !file.is_move() && file.original.is_none() && !is_dir_dependent(file))
+        {
+            let Some(target) = &file.target else {
+                continue;
+            };
+            self.backend
+                .write_file(&target.path, target.bytes.clone(), true, false)
+                .await
+                .map_err(map_backend_error)?;
+            self.undo.push(Undo::Remove(target.path.clone()));
+        }
+
+        // Phase 2: file-to-directory transitions (runs only when a regular file becomes a
+        // directory). Verify all remaining untouched files and apply content edits of moved files
+        // BEFORE creating any directory over a vacated regular file.
+        if !dir_replacing_sources.is_empty() {
+            for (path, original) in phase2_park_removals.iter().chain(&unparked_removals) {
+                self.expect_unchanged(path, original).await?;
+            }
+            for pending in &phase2_moves {
+                let Some(original) = files
+                    .get(pending.index)
+                    .and_then(|file| file.original.as_ref())
+                else {
+                    continue;
+                };
+                self.expect_unchanged(&pending.from, original).await?;
+            }
+
+            let mut overwritten_phase2 = HashSet::new();
+            for pending in &phase2_moves {
+                let Some(file) = files.get(pending.index) else {
+                    continue;
+                };
+                let (Some(original), Some(target)) = (&file.original, &file.target) else {
+                    continue;
+                };
+                if file.content_changes() {
+                    self.expect_unchanged(&pending.from, original).await?;
+                    self.overwrite(&pending.from, &target.bytes, &original.bytes)
+                        .await?;
+                    overwritten_phase2.insert(pending.index);
+                }
+            }
+
+            for (path, original) in phase2_park_removals {
+                let parked = parking_place(path)?;
+                self.expect_unchanged(path, original).await?;
+                self.rename(path, &parked).await?;
+                removals.push((parked, original));
+            }
+
+            self.move_files(
+                files,
+                phase2_moves,
+                &dir_replacing_sources,
+                Some(&overwritten_phase2),
+            )
+            .await?;
+
+            for file in files
+                .iter()
+                .filter(|file| !file.is_move() && file.original.is_none() && is_dir_dependent(file))
+            {
+                let Some(target) = &file.target else {
+                    continue;
+                };
+                self.record_created_dirs(&target.path, &dir_replacing_sources)?;
                 self.backend
                     .write_file(&target.path, target.bytes.clone(), true, false)
                     .await
@@ -94,6 +260,10 @@ impl Commit<'_> {
             }
         }
 
+        // Phase 3: removals come last so removed files keep their permissions on earlier failures.
+        for (path, original) in unparked_removals {
+            removals.push((path.clone(), original));
+        }
         for (path, original) in removals {
             self.expect_unchanged(&path, original).await?;
             self.backend
@@ -105,19 +275,13 @@ impl Commit<'_> {
         Ok(())
     }
 
-    async fn move_files(&mut self, files: &[StagedFile]) -> Result<(), PatchExecError> {
-        let moves = files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| file.is_move())
-            .filter_map(|(index, file)| {
-                Some(PendingMove {
-                    index,
-                    from: file.path.clone(),
-                    to: file.target.as_ref()?.path.clone(),
-                })
-            })
-            .collect();
+    async fn move_files(
+        &mut self,
+        files: &[StagedFile],
+        moves: Vec<PendingMove>,
+        dir_replacing_sources: &[RelativeResourcePath],
+        pre_overwritten: Option<&HashSet<usize>>,
+    ) -> Result<(), PatchExecError> {
         for step in plan_moves(moves)? {
             let (index, from, parked) = match step {
                 MoveStep::Park {
@@ -133,14 +297,68 @@ impl Commit<'_> {
             let (Some(original), Some(target)) = (&file.original, &file.target) else {
                 continue;
             };
-            self.expect_unchanged(&from, original).await?;
+            let already_overwritten = pre_overwritten.is_some_and(|set| set.contains(&index));
+            let expected_bytes = if already_overwritten {
+                &target.bytes
+            } else {
+                &original.bytes
+            };
+            self.expect_unchanged_bytes(&from, expected_bytes).await?;
             if let Some(parked) = parked {
                 self.rename(&from, &parked).await?;
             } else {
-                self.rename(&from, &target.path).await?;
-                if file.content_changes() {
-                    self.overwrite(target, original).await?;
+                if !dir_replacing_sources.is_empty() {
+                    self.record_created_dirs(&target.path, dir_replacing_sources)?;
                 }
+                self.rename(&from, &target.path).await?;
+                if file.content_changes() && !already_overwritten {
+                    self.overwrite(&target.path, &target.bytes, &original.bytes)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record every newly created ancestor directory from a vacated regular file down to the
+    /// immediate parent of `target`, shallowest-first so reverse rollback removes deepest-first.
+    fn record_created_dirs(
+        &mut self,
+        target: &RelativeResourcePath,
+        dir_replacing_sources: &[RelativeResourcePath],
+    ) -> Result<(), PatchExecError> {
+        let Some(root) = dir_replacing_sources
+            .iter()
+            .find(|source| is_strict_ancestor(source, target))
+        else {
+            return Ok(());
+        };
+        let Some(rest) = target
+            .as_str()
+            .strip_prefix(root.as_str())
+            .and_then(|suffix| suffix.strip_prefix('/'))
+        else {
+            return Ok(());
+        };
+
+        let mut current = root.as_str().to_owned();
+        if self.created_dirs.insert(current.clone()) {
+            self.undo.push(Undo::RemoveEmptyDir(root.clone()));
+        }
+        let mut segments = rest.split('/').peekable();
+        while let Some(segment) = segments.next() {
+            if segments.peek().is_none() {
+                break;
+            }
+            current.push('/');
+            current.push_str(segment);
+            if self.created_dirs.insert(current.clone()) {
+                let dir = RelativeResourcePath::parse(&current).map_err(|err| {
+                    EditError::apply(format!(
+                        "internal error tracking created directory `{current}`: {err}"
+                    ))
+                })?;
+                self.undo.push(Undo::RemoveEmptyDir(dir));
             }
         }
         Ok(())
@@ -156,12 +374,20 @@ impl Commit<'_> {
         path: &RelativeResourcePath,
         original: &OriginalFile,
     ) -> Result<(), PatchExecError> {
+        self.expect_unchanged_bytes(path, &original.bytes).await
+    }
+
+    async fn expect_unchanged_bytes(
+        &self,
+        path: &RelativeResourcePath,
+        expected: &[u8],
+    ) -> Result<(), PatchExecError> {
         let current = self
             .backend
             .read_file(path)
             .await
             .map_err(map_backend_error)?;
-        if current == original.bytes {
+        if current == expected {
             return Ok(());
         }
         Err(EditError::rejected(
@@ -176,15 +402,16 @@ impl Commit<'_> {
 
     async fn overwrite(
         &mut self,
-        target: &StagedTarget,
-        original: &OriginalFile,
+        path: &RelativeResourcePath,
+        new_bytes: &[u8],
+        original_bytes: &[u8],
     ) -> Result<(), PatchExecError> {
         self.backend
-            .write_file(&target.path, target.bytes.clone(), false, true)
+            .write_file(path, new_bytes.to_vec(), false, true)
             .await
             .map_err(map_backend_error)?;
         self.undo
-            .push(Undo::Overwrite(target.path.clone(), original.bytes.clone()));
+            .push(Undo::Overwrite(path.clone(), original_bytes.to_vec()));
         Ok(())
     }
 
@@ -213,6 +440,13 @@ impl Commit<'_> {
                 Undo::Remove(path) => (
                     format!("remove `{}`", path.as_str()),
                     self.backend.remove_file(&path).await,
+                ),
+                Undo::RemoveEmptyDir(path) => (
+                    format!("remove directory `{}`", path.as_str()),
+                    match self.backend.remove_empty_dir(&path).await {
+                        Err(BackendError::NotFound(_)) => Ok(()),
+                        other => other,
+                    },
                 ),
                 Undo::Overwrite(path, bytes) => (
                     format!("restore `{}`", path.as_str()),
