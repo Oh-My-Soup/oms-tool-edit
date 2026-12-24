@@ -51,20 +51,35 @@ pub trait FileBackend: Send + Sync {
         overwrite: bool,
     ) -> Result<(), BackendError>;
 
+    /// Whether this backend can remove empty directories created during a file-to-directory
+    /// transition so a failed commit can roll back cleanly.
+    ///
+    /// Backends that do not support empty-directory removal return `false` by default, causing
+    /// single-patch file-to-directory transitions to be refused before mutating disk.
+    fn supports_remove_empty_dir(&self) -> bool {
+        false
+    }
+
     /// Remove an empty directory that this commit created during rollback.
     ///
-    /// Backends backed by a hierarchical filesystem should override this so rolling back a
-    /// file-to-directory transition removes newly created empty directories before renaming the
-    /// original regular file back into place. Flat in-memory mocks and capability proxies without
-    /// directory removal inherit this no-op default.
+    /// Backends that return `true` from [`Self::supports_remove_empty_dir`] must override this
+    /// to remove newly created empty directories before renaming a vacated regular file back into
+    /// place. Backends without directory removal inherit this explicit error rather than silently
+    /// succeeding.
     async fn remove_empty_dir(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
-        let _ = path;
-        Ok(())
+        Err(BackendError::Io(format!(
+            "cannot remove empty directory `{}`: backend does not support empty-directory removal",
+            path.as_str()
+        )))
     }
 }
 
 /// Production [`FileBackend`] routing 100% of reads, writes, renames, and deletes through
 /// [`HostCapProxy`] with live fencing epochs (`lease_epoch`, `policy_epoch`, `capability_epoch`).
+///
+/// [`HostCapProxy`] currently exposes only regular-file mutations (no empty-directory removal),
+/// so `BrokerFileBackend` inherits `supports_remove_empty_dir() == false` and fail-closed
+/// `remove_empty_dir`.
 pub(crate) struct BrokerFileBackend {
     host_caps: Arc<dyn HostCapProxy>,
     root_handle: ResourceHandleId,

@@ -1,7 +1,7 @@
 //! What a patch does to each file, worked out in memory before anything is written.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -135,11 +135,25 @@ pub(super) async fn stage_patch(
     }
     clipboard.check_limits()?;
 
-    let vacated = check_destinations(&files)?;
+    let plan = check_destinations(&files)?;
+    if !backend.supports_remove_empty_dir() {
+        if let Some((source, target)) = &plan.file_to_dir {
+            return Err(EditError::apply(format!(
+                "Cannot replace regular file `{}` with directory for `{}` in a single patch because this backend does not support removing empty directories during rollback. Split this into two patches: first remove or move `{}`, then create or move files beneath `{}/`.",
+                source.as_str(),
+                target.as_str(),
+                source.as_str(),
+                source.as_str(),
+            ))
+            .into());
+        }
+    }
+
     let mut staged = Vec::with_capacity(files.len());
     for file in files {
         if file.deferred_new_file_check
-            && !vacated
+            && !plan
+                .vacated
                 .iter()
                 .any(|vacated_path| is_strict_ancestor(vacated_path, &file.path))
         {
@@ -151,7 +165,8 @@ pub(super) async fn stage_patch(
                 return Err(record_and_reject_noop(file.path.as_str(), raw_patch, store).into());
             }
             if file.is_move()
-                && !vacated
+                && !plan
+                    .vacated
                     .iter()
                     .any(|vacated_path| is_in_the_way(vacated_path, &target.path))
             {
@@ -409,11 +424,19 @@ impl ClaimedLines {
     }
 }
 
+struct DestinationPlan {
+    vacated: Vec<RelativeResourcePath>,
+    file_to_dir: Option<(RelativeResourcePath, RelativeResourcePath)>,
+}
+
 /// Refuse two files whose final paths collide (same path, or one is an ancestor directory of the
-/// other). Returns the existing paths that the patch leaves empty via `REM` or `MV`.
-fn check_destinations(files: &[FileEdits]) -> Result<Vec<RelativeResourcePath>, EditError> {
+/// other). Returns the existing paths that the patch leaves empty via `REM` or `MV`, plus the
+/// first file-to-directory transition `(vacated_source, descendant_target)` in deterministic
+/// order if any.
+fn check_destinations(files: &[FileEdits]) -> Result<DestinationPlan, EditError> {
     let mut vacated = Vec::new();
-    let mut claimed: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut destinations = Vec::with_capacity(files.len());
+    let mut claimed = BTreeSet::new();
     for file in files {
         let destination = file.destination()?;
         if destination.as_ref() != Some(&file.path) {
@@ -431,6 +454,7 @@ fn check_destinations(files: &[FileEdits]) -> Result<Vec<RelativeResourcePath>, 
                 ),
             ));
         }
+        destinations.push(destination);
     }
 
     for dest in &claimed {
@@ -447,7 +471,17 @@ fn check_destinations(files: &[FileEdits]) -> Result<Vec<RelativeResourcePath>, 
             parent = ancestor;
         }
     }
-    Ok(vacated)
+
+    let file_to_dir = vacated.iter().find_map(|source| {
+        destinations
+            .iter()
+            .find(|dest| is_strict_ancestor(source, dest))
+            .map(|dest| (source.clone(), dest.clone()))
+    });
+    Ok(DestinationPlan {
+        vacated,
+        file_to_dir,
+    })
 }
 
 async fn refuse_existing_new_file(

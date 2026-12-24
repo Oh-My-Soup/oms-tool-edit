@@ -26,9 +26,7 @@ use oms_sdk::{
     HostFsWriteRequest, HostFsWriteResponse, ProgressReporter, SdkError, Tool,
     ToolExecutionContext,
 };
-use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, LiveEpochFence,
-};
+use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
 use oms_tool_edit::{
     BackendError, EditStore, FileBackend, HashlineEditTool, PatchExecError, Rejection,
     apply_patch_transactional, file_hash,
@@ -166,6 +164,28 @@ impl FileBackend for MemoryFiles {
         }
         let file = files.remove(&from).ok_or(BackendError::NotFound(from))?;
         files.insert(to, file);
+        Ok(())
+    }
+
+    fn supports_remove_empty_dir(&self) -> bool {
+        true
+    }
+
+    async fn remove_empty_dir(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
+        self.check_fence()?;
+        let prefix = format!("{}/", self.key(path));
+        if self
+            .files
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with(&prefix))
+        {
+            return Err(BackendError::Io(format!(
+                "{}: directory not empty",
+                path.as_str()
+            )));
+        }
         Ok(())
     }
 }
@@ -836,7 +856,9 @@ struct RealDirBackend {
     root: PathBuf,
     fail_write: Option<String>,
     fail_rename: Option<String>,
+    fail_remove: Option<String>,
     fail_remove_parked: bool,
+    fail_remove_empty_dir: Option<String>,
 }
 
 impl RealDirBackend {
@@ -845,7 +867,9 @@ impl RealDirBackend {
             root: root.to_path_buf(),
             fail_write: None,
             fail_rename: None,
+            fail_remove: None,
             fail_remove_parked: false,
+            fail_remove_empty_dir: None,
         }
     }
 
@@ -895,7 +919,9 @@ impl FileBackend for RealDirBackend {
     }
 
     async fn remove_file(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
-        if self.fail_remove_parked && path.as_str().contains(".hashline-swap-") {
+        if self.fail_remove.as_deref() == Some(path.as_str())
+            || (self.fail_remove_parked && path.as_str().contains(".hashline-swap-"))
+        {
             return Err(BackendError::Io(format!(
                 "{}: simulated unlink failure",
                 path.as_str()
@@ -934,7 +960,17 @@ impl FileBackend for RealDirBackend {
         fs::rename(&src, &dst).map_err(|err| map_io_error(to.as_str(), &err))
     }
 
+    fn supports_remove_empty_dir(&self) -> bool {
+        true
+    }
+
     async fn remove_empty_dir(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
+        if self.fail_remove_empty_dir.as_deref() == Some(path.as_str()) {
+            return Err(BackendError::Io(format!(
+                "{}: simulated rmdir failure",
+                path.as_str()
+            )));
+        }
         let full = self.resolve(path);
         fs::remove_dir(&full).map_err(|err| map_io_error(path.as_str(), &err))
     }
@@ -1013,14 +1049,10 @@ async fn file_to_directory_staging_and_commit_succeed_on_real_filesystem() {
     ] {
         fs::write(ws.path(name), body).unwrap();
     }
+    #[cfg(unix)]
+    fs::set_permissions(ws.path("c"), PermissionsExt::from_mode(0o755)).unwrap();
 
-    let broker = Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial()));
-    broker.register_root(
-        BrokeredRoot::open_default(ResourceHandleId::new("workspace").unwrap(), &ws.dir)
-            .unwrap()
-            .with_write_enabled(DEFAULT_MAX_WRITE_BYTES),
-    );
-    let tool = HashlineEditTool::new();
+    let backend = RealDirBackend::new(&ws.dir);
     let patch = format!(
         "\
 [b#{}]
@@ -1030,6 +1062,8 @@ REM
 [d#{}]
 MV c/d
 [c#{}]
+PUT 1.=1:
++edited-c
 MV c/c
 [e/sub/new.txt#NEW]
 PUT <1:
@@ -1044,14 +1078,21 @@ REM
         file_hash("e\n"),
     );
 
-    let out = tool
-        .execute(edit_invocation(&patch), edit_ctx(broker))
+    apply_patch_transactional(&patch, &backend, &EditStore::new())
         .await
-        .expect("broker execution must not fail with hard security error");
-    assert!(!out.is_error, "file-to-dir patch failed: {out:?}");
+        .expect("real-filesystem backend with empty-dir removal must commit file-to-dir patch");
 
     assert_eq!(fs::read_to_string(ws.path("a/b")).unwrap(), "b\n");
-    assert_eq!(fs::read_to_string(ws.path("c/c")).unwrap(), "c\n");
+    assert_eq!(fs::read_to_string(ws.path("c/c")).unwrap(), "edited-c\n");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::symlink_metadata(ws.path("c/c"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
     assert_eq!(fs::read_to_string(ws.path("c/d")).unwrap(), "d\n");
     assert_eq!(
         fs::read_to_string(ws.path("e/sub/new.txt")).unwrap(),
@@ -1061,56 +1102,109 @@ REM
 }
 
 #[tokio::test]
-async fn file_to_directory_rollback_on_later_failure_restores_file_over_broker() {
-    let ws = TempDirWorkspace::new("file-to-dir-broker-rb");
+async fn file_to_directory_patches_are_refused_without_mutation_over_broker() {
+    let ws = TempDirWorkspace::new("file-to-dir-broker-refuse");
     fs::write(ws.path("a"), "precious original\n").unwrap();
+    fs::write(ws.path("b"), "sibling\n").unwrap();
     fs::write(ws.path("later.txt"), "later\n").unwrap();
     #[cfg(unix)]
     fs::set_permissions(ws.path("a"), PermissionsExt::from_mode(0o755)).unwrap();
 
-    let inner = Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial()));
-    inner.register_root(
+    let broker = Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial()));
+    broker.register_root(
         BrokeredRoot::open_default(ResourceHandleId::new("workspace").unwrap(), &ws.dir)
             .unwrap()
-            .with_write_enabled(DEFAULT_MAX_WRITE_BYTES),
+            .with_write_enabled(64),
     );
-    let broker = Arc::new(ConcurrentEditBroker {
-        inner: inner.clone(),
+    let tool = HashlineEditTool::new();
+    let tag_a = file_hash("precious original\n");
+    let tag_b = file_hash("sibling\n");
+    let tag_later = file_hash("later\n");
+
+    // Every single-patch file-to-directory transition over BrokerFileBackend (which cannot
+    // remove created directories on rollback) must be refused BEFORE mutating disk:
+    // 1. Nested reserved metadata failure after a sibling `#NEW` under `a/`.
+    // 2. `PUT` + `MV a -> a/a` with a nested reserved metadata failure (would lose original bytes
+    //    if pre-overwritten and left behind an unremovable `a/` directory).
+    // 3. Broker `max_write_bytes` cap failure after a first `#NEW` under `a/`.
+    // 4. File-to-dir patch mixed with a normal edit to `later.txt`.
+    // 5. Minimal single file-to-dir transition (`REM a` + `a/b#NEW`).
+    let oversized = "x".repeat(128);
+    let refused_patches = [
+        format!(
+            "[a#{tag_a}]\nREM\n[a/b#NEW]\nPUT <1:\n+b\n[a/.git/hooks/pre-commit#NEW]\nPUT <1:\n+#!/bin/sh\n"
+        ),
+        format!("[a#{tag_a}]\nPUT 1.=1:\n+edited\nMV a/a\n[a/.git/evil#NEW]\nPUT <1:\n+evil\n"),
+        format!("[a#{tag_a}]\nREM\n[a/b#NEW]\nPUT <1:\n+b\n[a/huge#NEW]\nPUT <1:\n+{oversized}\n"),
+        format!(
+            "[a#{tag_a}]\nREM\n[a/b#NEW]\nPUT <1:\n+b\n[later.txt#{tag_later}]\nPUT 1.=1:\n+modified\n"
+        ),
+        format!("[a#{tag_a}]\nMV other\n[b#{tag_b}]\nMV a/b\n"),
+        format!("[a#{tag_a}]\nREM\n[a/b#NEW]\nPUT <1:\n+b\n"),
+    ];
+
+    for patch in refused_patches {
+        let out = tool
+            .execute(edit_invocation(&patch), edit_ctx(broker.clone()))
+            .await
+            .expect("refusal must return semantic ToolOutput without security error");
+        assert!(out.is_error, "file-to-dir patch must be refused: {patch}");
+        assert_eq!(out.details_json["error_kind"], "Apply", "{out:?}");
+        let err_msg = out.details_json["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("two patches"),
+            "error must guide caller to split into two patches: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains("rollback encountered"),
+            "refusal must occur before any disk mutation: {err_msg}"
+        );
+        assert!(ws.path("a").is_file(), "`a` must remain a regular file");
+        assert_eq!(
+            fs::read_to_string(ws.path("a")).unwrap(),
+            "precious original\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::symlink_metadata(ws.path("a"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_to_string(ws.path("later.txt")).unwrap(), "later\n");
+        assert_eq!(ws.root_entries(), ["a", "b", "later.txt"]);
+    }
+
+    // Exact-path replacement (no directory created) still executes and rolls back cleanly over
+    // the broker on concurrent edits or reserved-path failures.
+    let concurrent = Arc::new(ConcurrentEditBroker {
+        inner: broker.clone(),
         root_dir: ws.dir.clone(),
         mutate_after_first_read: Mutex::new(Some((
             "later.txt".to_owned(),
             b"externally modified\n".to_vec(),
         ))),
     });
-    let tool = HashlineEditTool::new();
-
-    // Case 1: Concurrent edit triggers expect_unchanged TagMismatch on a later section.
-    let patch = format!(
-        "\
-[a#{}]
-REM
-[a/b#NEW]
-PUT <1:
-+child
-[later.txt#{}]
-PUT 1.=1:
-+modified
-",
-        file_hash("precious original\n"),
-        file_hash("later\n"),
+    let exact_replace_concurrent = format!(
+        "[a#{tag_a}]\nREM\n[b#{tag_b}]\nMV a\n[later.txt#{tag_later}]\nPUT 1.=1:\n+modified\n"
     );
     let out = tool
-        .execute(edit_invocation(&patch), edit_ctx(broker))
+        .execute(
+            edit_invocation(&exact_replace_concurrent),
+            edit_ctx(concurrent),
+        )
         .await
         .expect("semantic TagMismatch returns ToolOutput");
-    assert!(out.is_error, "expected TagMismatch rejection");
+    assert!(out.is_error);
     assert_eq!(out.details_json["error_kind"], "TagMismatch");
-    let err_msg = out.details_json["error"].as_str().unwrap_or("");
     assert!(
-        !err_msg.contains("rollback encountered"),
-        "rollback must succeed cleanly: {err_msg}"
+        !out.details_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("rollback encountered")
     );
-    assert!(ws.path("a").is_file(), "`a` must remain a regular file");
     assert_eq!(
         fs::read_to_string(ws.path("a")).unwrap(),
         "precious original\n"
@@ -1124,43 +1218,143 @@ PUT 1.=1:
             & 0o777,
         0o755
     );
+    assert_eq!(fs::read_to_string(ws.path("b")).unwrap(), "sibling\n");
     assert_eq!(
         fs::read_to_string(ws.path("later.txt")).unwrap(),
         "externally modified\n"
     );
-    assert_eq!(ws.root_entries(), ["a", "later.txt"]);
+    assert_eq!(ws.root_entries(), ["a", "b", "later.txt"]);
 
-    // Case 2: Later section fails with hard CapabilityDenied (reserved metadata path).
-    let deny_patch = format!(
-        "\
-[a#{}]
-REM
-[a/b#NEW]
-PUT <1:
-+child
-[.git/hooks/pre-commit#NEW]
-PUT <1:
-+#!/bin/sh
-",
-        file_hash("precious original\n"),
+    // Exact-path replacement followed by a hard `CapabilityDenied` after `a` was already parked
+    // and `b` was already moved into `a` rolls back cleanly over the broker.
+    let exact_replace_denied = format!(
+        "[a#{tag_a}]\nREM\n[b#{tag_b}]\nMV a\n[.git/hooks/pre-commit#NEW]\nPUT <1:\n+#!/bin/sh\n"
     );
-    let err = tool
-        .execute(edit_invocation(&deny_patch), edit_ctx(inner))
+    let deny_err = tool
+        .execute(
+            edit_invocation(&exact_replace_denied),
+            edit_ctx(broker.clone()),
+        )
         .await
         .unwrap_err();
-    let SdkError::CapabilityDenied(msg) = err else {
-        panic!("expected CapabilityDenied, got {err:?}");
+    let SdkError::CapabilityDenied(deny_msg) = deny_err else {
+        panic!("expected CapabilityDenied, got {deny_err:?}");
     };
     assert!(
-        !msg.contains("rollback encountered"),
-        "rollback must succeed cleanly: {msg}"
+        !deny_msg.contains("rollback encountered"),
+        "exact-path rollback over broker must succeed cleanly: {deny_msg}"
     );
-    assert!(ws.path("a").is_file(), "`a` must remain a regular file");
     assert_eq!(
         fs::read_to_string(ws.path("a")).unwrap(),
         "precious original\n"
     );
-    assert_eq!(ws.root_entries(), ["a", "later.txt"]);
+    #[cfg(unix)]
+    assert_eq!(
+        fs::symlink_metadata(ws.path("a"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_to_string(ws.path("b")).unwrap(), "sibling\n");
+    assert_eq!(ws.root_entries(), ["a", "b", "later.txt"]);
+
+    // Sibling prefix (`a2/b` while removing `a`) is NOT a file-to-directory transition and must
+    // still succeed in one patch over the broker, and then the two-patch workflow (`a/b#NEW`)
+    // succeeds cleanly too.
+    let step_one = format!("[a#{tag_a}]\nREM\n[a2/b#NEW]\nPUT <1:\n+sibling-dir\n");
+    let out_one = tool
+        .execute(edit_invocation(&step_one), edit_ctx(broker.clone()))
+        .await
+        .expect("step 1 must succeed");
+    assert!(!out_one.is_error, "step 1 failed: {out_one:?}");
+    assert_eq!(
+        fs::read_to_string(ws.path("a2/b")).unwrap(),
+        "sibling-dir\n"
+    );
+    let step_two = "[a/b#NEW]\nPUT <1:\n+b\n";
+    let out_two = tool
+        .execute(edit_invocation(step_two), edit_ctx(broker))
+        .await
+        .expect("step 2 must succeed");
+    assert!(!out_two.is_error, "step 2 failed: {out_two:?}");
+    assert_eq!(fs::read_to_string(ws.path("a/b")).unwrap(), "b\n");
+}
+
+#[tokio::test]
+async fn default_file_backend_rejects_empty_dir_removal_explicitly() {
+    struct MinimalBackend {
+        writes: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl FileBackend for MinimalBackend {
+        async fn read_file(&self, path: &RelativeResourcePath) -> Result<Vec<u8>, BackendError> {
+            if path.as_str() == "a" {
+                Ok(b"original\n".to_vec())
+            } else {
+                Err(BackendError::NotFound(path.as_str().to_owned()))
+            }
+        }
+
+        async fn write_file(
+            &self,
+            path: &RelativeResourcePath,
+            _content: Vec<u8>,
+            _create_parents: bool,
+            _overwrite: bool,
+        ) -> Result<(), BackendError> {
+            self.writes.lock().unwrap().push(path.as_str().to_owned());
+            Ok(())
+        }
+
+        async fn remove_file(&self, path: &RelativeResourcePath) -> Result<(), BackendError> {
+            self.writes.lock().unwrap().push(path.as_str().to_owned());
+            Ok(())
+        }
+
+        async fn rename_file(
+            &self,
+            _from: &RelativeResourcePath,
+            to: &RelativeResourcePath,
+            _create_parents: bool,
+            _overwrite: bool,
+        ) -> Result<(), BackendError> {
+            self.writes.lock().unwrap().push(to.as_str().to_owned());
+            Ok(())
+        }
+    }
+
+    let backend = MinimalBackend {
+        writes: Mutex::new(Vec::new()),
+    };
+    assert!(!backend.supports_remove_empty_dir());
+    let dir_path = RelativeResourcePath::parse("a").unwrap();
+    let rmdir_err = backend
+        .remove_empty_dir(&dir_path)
+        .await
+        .expect_err("default remove_empty_dir must fail explicitly instead of returning Ok(())");
+    assert!(
+        matches!(rmdir_err, BackendError::Io(ref msg) if msg.contains("does not support")),
+        "unexpected default remove_empty_dir error: {rmdir_err:?}"
+    );
+
+    let patch = format!(
+        "[a#{}]\nREM\n[a/b#NEW]\nPUT <1:\n+b\n",
+        file_hash("original\n")
+    );
+    let err = apply_patch_transactional(&patch, &backend, &EditStore::new())
+        .await
+        .unwrap_err();
+    let PatchExecError::Edit(edit_err) = err else {
+        panic!("expected Apply edit error, got {err:?}");
+    };
+    assert_eq!(edit_err.kind, Rejection::Apply);
+    assert!(
+        backend.writes.lock().unwrap().is_empty(),
+        "no mutation may run when backend cannot remove empty directories"
+    );
 }
 
 #[tokio::test]
@@ -1379,6 +1573,124 @@ async fn file_to_directory_rollback_after_directory_creation_restores_original_f
         assert_eq!(fs::read_to_string(ws.path("a/x")).unwrap(), "original-x\n");
         assert_eq!(ws.root_entries(), ["a", "b"]);
     }
+
+    // 7. Phase 3 removal failure AFTER `PUT + MV a -> a/a` was overwritten rolls back cleanly.
+    {
+        let ws = TempDirWorkspace::new("dir-rb-post-overwrite");
+        fs::write(ws.path("a"), "original-a\n").unwrap();
+        fs::write(ws.path("d"), "original-x\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(ws.path("a"), PermissionsExt::from_mode(0o755)).unwrap();
+
+        let mut backend = RealDirBackend::new(&ws.dir);
+        backend.fail_remove = Some("d".to_owned());
+        let patch = format!("[a#{tag_a}]\nPUT 1.=1:\n+edited-a\nMV a/a\n[d#{tag_x}]\nREM\n");
+        let err = apply_patch_transactional(&patch, &backend, &EditStore::new())
+            .await
+            .unwrap_err();
+        let PatchExecError::Edit(edit_err) = err else {
+            panic!("expected Io edit error, got {err:?}");
+        };
+        assert!(
+            edit_err.message.contains("simulated unlink failure"),
+            "unexpected error: {}",
+            edit_err.message
+        );
+        assert!(
+            !edit_err.message.contains("rollback encountered"),
+            "unexpected rollback failure: {}",
+            edit_err.message
+        );
+        assert!(ws.path("a").is_file());
+        assert_eq!(fs::read_to_string(ws.path("a")).unwrap(), "original-a\n");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::symlink_metadata(ws.path("a"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read_to_string(ws.path("d")).unwrap(), "original-x\n");
+        assert_eq!(ws.root_entries(), ["a", "d"]);
+    }
+}
+
+#[tokio::test]
+async fn file_to_directory_move_with_edit_preserves_original_bytes_when_rmdir_fails() {
+    let tag_a = file_hash("original-a\n");
+    let tag_d = file_hash("original-d\n");
+
+    // Case A: Failure during Phase 2 `#NEW` write before moved-file overwrite, combined with a
+    // failing `remove_empty_dir`: rollback surfaces the rmdir error explicitly and the parked file
+    // still holds the exact original bytes (never uncommitted edited bytes).
+    {
+        let ws = TempDirWorkspace::new("dir-rb-rmdir-fail-pre-ow");
+        fs::write(ws.path("a"), "original-a\n").unwrap();
+
+        let mut backend = RealDirBackend::new(&ws.dir);
+        backend.fail_write = Some("a/fail".to_owned());
+        backend.fail_remove_empty_dir = Some("a".to_owned());
+        let patch =
+            format!("[a#{tag_a}]\nPUT 1.=1:\n+edited-a\nMV a/a\n[a/fail#NEW]\nPUT <1:\n+x\n");
+        let err = apply_patch_transactional(&patch, &backend, &EditStore::new())
+            .await
+            .unwrap_err();
+        let PatchExecError::Edit(edit_err) = err else {
+            panic!("expected Io edit error, got {err:?}");
+        };
+        assert!(
+            edit_err.message.contains("simulated rmdir failure"),
+            "rmdir failure must be surfaced visibly: {}",
+            edit_err.message
+        );
+        let parked = ws
+            .root_entries()
+            .into_iter()
+            .find(|name| name.starts_with(".hashline-swap-"))
+            .expect("parked file must retain original bytes when rmdir fails");
+        assert_eq!(
+            fs::read_to_string(ws.path(&parked)).unwrap(),
+            "original-a\n",
+            "parked file must retain original bytes, not uncommitted edits"
+        );
+    }
+
+    // Case B: Failure in Phase 3 AFTER `a/a` was overwritten, combined with a failing
+    // `remove_empty_dir`: `Undo::Overwrite("a/a", original)` still runs BEFORE rename/rmdir, so
+    // the parked file retains exact original bytes.
+    {
+        let ws = TempDirWorkspace::new("dir-rb-rmdir-fail-post-ow");
+        fs::write(ws.path("a"), "original-a\n").unwrap();
+        fs::write(ws.path("d"), "original-d\n").unwrap();
+
+        let mut backend = RealDirBackend::new(&ws.dir);
+        backend.fail_remove = Some("d".to_owned());
+        backend.fail_remove_empty_dir = Some("a".to_owned());
+        let patch = format!("[a#{tag_a}]\nPUT 1.=1:\n+edited-a\nMV a/a\n[d#{tag_d}]\nREM\n");
+        let err = apply_patch_transactional(&patch, &backend, &EditStore::new())
+            .await
+            .unwrap_err();
+        let PatchExecError::Edit(edit_err) = err else {
+            panic!("expected Io edit error, got {err:?}");
+        };
+        assert!(
+            edit_err.message.contains("simulated rmdir failure"),
+            "rmdir failure must be surfaced visibly: {}",
+            edit_err.message
+        );
+        let parked = ws
+            .root_entries()
+            .into_iter()
+            .find(|name| name.starts_with(".hashline-swap-"))
+            .expect("parked file must retain original bytes when rmdir fails");
+        assert_eq!(
+            fs::read_to_string(ws.path(&parked)).unwrap(),
+            "original-a\n",
+            "parked file must retain original bytes after overwrite undo"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1399,4 +1711,43 @@ async fn ancestor_and_descendant_final_destinations_are_refused() {
     }
     assert_eq!(files.text("a").unwrap(), "a\n");
     assert_eq!(files.text("x").unwrap(), "x\n");
+}
+
+#[tokio::test]
+async fn destination_collision_error_is_deterministic_across_multiple_collisions() {
+    let files = MemoryFiles::default();
+    let store = EditStore::new();
+    let forward = "\
+[a#NEW]
+PUT <1:
++root
+[a/d#NEW]
+PUT <1:
++d
+[a/b#NEW]
+PUT <1:
++b
+[a/c#NEW]
+PUT <1:
++c
+";
+    let reversed = "\
+[a/d#NEW]
+PUT <1:
++d
+[a/c#NEW]
+PUT <1:
++c
+[a/b#NEW]
+PUT <1:
++b
+[a#NEW]
+PUT <1:
++root
+";
+    let expected = "DestinationCollision: Conflicting destination paths `a` and `a/b` cannot coexist as both file and directory.";
+    for _ in 0..64 {
+        assert_eq!(apply(&files, &store, forward).await.unwrap_err(), expected);
+        assert_eq!(apply(&files, &store, reversed).await.unwrap_err(), expected);
+    }
 }

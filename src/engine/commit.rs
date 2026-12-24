@@ -85,6 +85,13 @@ impl Commit<'_> {
             .map(|file| file.path.clone())
             .collect();
 
+        if !dir_replacing_sources.is_empty() && !self.backend.supports_remove_empty_dir() {
+            return Err(EditError::apply(
+                "Cannot commit file-to-directory transition: backend does not support removing empty directories during rollback.",
+            )
+            .into());
+        }
+
         let is_dir_dependent = |file: &StagedFile| {
             file.target.as_ref().is_some_and(|target| {
                 dir_replacing_sources
@@ -171,7 +178,7 @@ impl Commit<'_> {
 
         // Phase 1: all moves, in-place overwrites, and new files that do not trigger a
         // file-to-directory transition. Failures here roll back without leaving any directory.
-        self.move_files(files, phase1_moves, &[], None).await?;
+        self.move_files(files, phase1_moves, &[], true).await?;
 
         for file in files.iter().filter(|file| !file.is_move()) {
             let (Some(original), Some(target)) = (&file.original, &file.target) else {
@@ -197,8 +204,10 @@ impl Commit<'_> {
         }
 
         // Phase 2: file-to-directory transitions (runs only when a regular file becomes a
-        // directory). Verify all remaining untouched files and apply content edits of moved files
-        // BEFORE creating any directory over a vacated regular file.
+        // directory on a backend that supports empty-directory removal). Verify all remaining
+        // untouched files before creating any directory, keep moved files at their original bytes
+        // until every move and new-file creation succeeds, and only then apply moved-file edits
+        // so rollback restores original bytes in place before any rename or directory removal.
         if !dir_replacing_sources.is_empty() {
             for (path, original) in phase2_park_removals.iter().chain(&unparked_removals) {
                 self.expect_unchanged(path, original).await?;
@@ -213,22 +222,6 @@ impl Commit<'_> {
                 self.expect_unchanged(&pending.from, original).await?;
             }
 
-            let mut overwritten_phase2 = HashSet::new();
-            for pending in &phase2_moves {
-                let Some(file) = files.get(pending.index) else {
-                    continue;
-                };
-                let (Some(original), Some(target)) = (&file.original, &file.target) else {
-                    continue;
-                };
-                if file.content_changes() {
-                    self.expect_unchanged(&pending.from, original).await?;
-                    self.overwrite(&pending.from, &target.bytes, &original.bytes)
-                        .await?;
-                    overwritten_phase2.insert(pending.index);
-                }
-            }
-
             for (path, original) in phase2_park_removals {
                 let parked = parking_place(path)?;
                 self.expect_unchanged(path, original).await?;
@@ -236,13 +229,8 @@ impl Commit<'_> {
                 removals.push((parked, original));
             }
 
-            self.move_files(
-                files,
-                phase2_moves,
-                &dir_replacing_sources,
-                Some(&overwritten_phase2),
-            )
-            .await?;
+            self.move_files(files, phase2_moves, &dir_replacing_sources, false)
+                .await?;
 
             for file in files
                 .iter()
@@ -257,6 +245,18 @@ impl Commit<'_> {
                     .await
                     .map_err(map_backend_error)?;
                 self.undo.push(Undo::Remove(target.path.clone()));
+            }
+
+            for file in files
+                .iter()
+                .filter(|file| file.is_move() && is_dir_dependent(file) && file.content_changes())
+            {
+                let (Some(original), Some(target)) = (&file.original, &file.target) else {
+                    continue;
+                };
+                self.expect_unchanged(&target.path, original).await?;
+                self.overwrite(&target.path, &target.bytes, &original.bytes)
+                    .await?;
             }
         }
 
@@ -280,7 +280,7 @@ impl Commit<'_> {
         files: &[StagedFile],
         moves: Vec<PendingMove>,
         dir_replacing_sources: &[RelativeResourcePath],
-        pre_overwritten: Option<&HashSet<usize>>,
+        apply_overwrites: bool,
     ) -> Result<(), PatchExecError> {
         for step in plan_moves(moves)? {
             let (index, from, parked) = match step {
@@ -297,13 +297,7 @@ impl Commit<'_> {
             let (Some(original), Some(target)) = (&file.original, &file.target) else {
                 continue;
             };
-            let already_overwritten = pre_overwritten.is_some_and(|set| set.contains(&index));
-            let expected_bytes = if already_overwritten {
-                &target.bytes
-            } else {
-                &original.bytes
-            };
-            self.expect_unchanged_bytes(&from, expected_bytes).await?;
+            self.expect_unchanged(&from, original).await?;
             if let Some(parked) = parked {
                 self.rename(&from, &parked).await?;
             } else {
@@ -311,7 +305,7 @@ impl Commit<'_> {
                     self.record_created_dirs(&target.path, dir_replacing_sources)?;
                 }
                 self.rename(&from, &target.path).await?;
-                if file.content_changes() && !already_overwritten {
+                if apply_overwrites && file.content_changes() {
                     self.overwrite(&target.path, &target.bytes, &original.bytes)
                         .await?;
                 }
@@ -374,20 +368,12 @@ impl Commit<'_> {
         path: &RelativeResourcePath,
         original: &OriginalFile,
     ) -> Result<(), PatchExecError> {
-        self.expect_unchanged_bytes(path, &original.bytes).await
-    }
-
-    async fn expect_unchanged_bytes(
-        &self,
-        path: &RelativeResourcePath,
-        expected: &[u8],
-    ) -> Result<(), PatchExecError> {
         let current = self
             .backend
             .read_file(path)
             .await
             .map_err(map_backend_error)?;
-        if current == expected {
+        if current == original.bytes {
             return Ok(());
         }
         Err(EditError::rejected(
