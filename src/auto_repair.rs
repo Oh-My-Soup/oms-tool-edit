@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use oms_contracts::RelativeResourcePath;
+use oms_sdk::hashline::{BlockTarget, Token};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -23,7 +24,6 @@ use crate::{
     },
     store::EditStore,
     text::{canonical_text, push_fmt, split_lines, strip_leading_dot_slashes},
-    tokenizer::{BlockTarget, Token},
     types::{line_number, saturating_u32},
 };
 

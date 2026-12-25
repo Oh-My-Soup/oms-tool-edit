@@ -1,11 +1,11 @@
 //! `EditMode::Magic` — deterministic, fail-closed auto-detection of `Hashline`, `Patch`,
 //! `Sloppy`, or `Replace` edit inputs.
 
+use oms_sdk::hashline::{NEW_FILE_TAG, is_snapshot_tag};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{EditError, Rejection},
-    hash::{NEW_FILE_TAG, is_snapshot_tag},
     text::canonical_text,
 };
 

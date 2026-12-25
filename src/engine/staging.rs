@@ -6,6 +6,7 @@ use std::{
 };
 
 use oms_contracts::RelativeResourcePath;
+use oms_sdk::hashline::{ParsedSectionOps, is_not_cut, validate_file_ops};
 
 use super::{
     BackendError, FileBackend, MAX_EDIT_FILE_BYTES, PatchExecError,
@@ -21,7 +22,6 @@ use crate::{
     error::{EditError, Rejection},
     hash::{file_hash, format_hashline_header},
     input::{PatchSection, SectionTag, parse_patch},
-    parser::{ParsedSectionOps, is_not_cut, validate_file_ops},
     store::{Clipboard, EditStore, NOOP_HARD_LIMIT},
     text::{
         LineEndingMap, canonical_text, normalize_to_lf_with_map, restore_lines_preserving_endings,

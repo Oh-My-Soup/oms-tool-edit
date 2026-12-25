@@ -10,11 +10,11 @@
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, CapabilityEpoch, CapabilitySpec, ConflictFootprint, ContentBlock,
-    FsConstraints, LeaseEpoch, MountMode, PolicyEpoch, ResourceHandleId, SchedulingClass,
-    SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, ContentBlock, FsConstraints, MountMode,
+    ResourceHandleId, SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation,
+    ToolOutput,
 };
-use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{EpochSnapshot, SdkError, Tool, ToolExecutionContext};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -106,23 +106,6 @@ impl HashlineEditTool {
     #[must_use]
     pub fn store(&self) -> &EditStore {
         &self.store
-    }
-}
-
-fn extract_fencing_epochs(
-    invocation: &ToolInvocation,
-) -> (LeaseEpoch, PolicyEpoch, CapabilityEpoch) {
-    match &invocation.binding {
-        Some(binding) => (
-            binding.lease_epoch,
-            binding.policy_epoch,
-            binding.capability_epoch,
-        ),
-        None => (
-            LeaseEpoch::initial(),
-            PolicyEpoch::initial(),
-            CapabilityEpoch::initial(),
-        ),
     }
 }
 
@@ -433,7 +416,7 @@ impl Tool for HashlineEditTool {
             && !raw_input.preview_only;
 
         let (edit_input, options, preview_only) = resolve_tool_request(raw_input)?;
-        let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
+        let epochs = EpochSnapshot::from_invocation(&invocation);
 
         ctx.progress
             .emit("staging edit via host capability broker", None, None)
@@ -448,9 +431,9 @@ impl Tool for HashlineEditTool {
         let backend = BrokerFileBackend::new(
             ctx.host_caps,
             root_handle,
-            lease_epoch,
-            policy_epoch,
-            capability_epoch,
+            epochs.lease_epoch,
+            epochs.policy_epoch,
+            epochs.capability_epoch,
             ctx.cancel,
         );
 

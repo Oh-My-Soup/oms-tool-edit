@@ -26,10 +26,8 @@ mod input;
 mod listing;
 mod modes;
 mod notebook;
-mod parser;
 mod store;
 mod text;
-mod tokenizer;
 mod tool;
 mod types;
 
@@ -72,9 +70,9 @@ pub use notebook::{
     stringify_notebook_json,
 };
 use oms_contracts::{ContractSlot, TrustClass};
+pub use oms_sdk::hashline::ParsedSectionOps;
 use oms_sdk::{RpcToolServer, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
-pub use parser::ParsedSectionOps;
 pub use store::{Clipboard, EditStore, NOOP_HARD_LIMIT, Snapshot};
 pub use tool::{EDIT_TOOL_ID, HashlineEditTool};
 pub use types::{Anchor, ApplyResult, BlockMode, BlockSpan, Cursor, Edit, PasteTarget};

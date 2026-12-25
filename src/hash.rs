@@ -6,12 +6,6 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// Number of hexadecimal characters in a hashline snapshot tag.
-const FILE_HASH_LENGTH: usize = 4;
-
-/// Sentinel tag used to create a brand-new file exclusively (`[path#NEW]`).
-pub(crate) const NEW_FILE_TAG: &str = "NEW";
-
 // Standard xxHash32 primes (Yann Collet xxHash specification v0.1.1).
 const PRIME32_1: u32 = 0x9E37_79B1;
 const PRIME32_2: u32 = 0x85EB_CA77;
@@ -223,12 +217,6 @@ pub(crate) fn version_id(text: &str) -> u64 {
         tagged_part(line).hash(&mut hasher);
     }
     hasher.finish()
-}
-
-/// Whether `tag` is a valid 4-hex snapshot tag (case-insensitive hex digits).
-#[must_use]
-pub(crate) fn is_snapshot_tag(tag: &str) -> bool {
-    tag.len() == FILE_HASH_LENGTH && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Format a hashline file section header `[path#TAG]` (quoting `path` if it contains
