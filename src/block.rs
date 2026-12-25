@@ -17,7 +17,7 @@ mod language;
 mod markdown;
 mod structural;
 
-pub(crate) use self::structural::enclosing_header_for_line;
+pub(crate) use self::structural::EnclosingHeaderResolver;
 pub use self::structural::{
     EnclosingBlock, StructuralBlockKind, classify_block_kind, resolve_enclosing_block_at,
 };

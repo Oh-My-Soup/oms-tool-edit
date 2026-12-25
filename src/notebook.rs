@@ -14,7 +14,7 @@ use crate::{
     engine::MAX_EDIT_FILE_BYTES,
     error::{EditError, Rejection},
     hash::xxh32,
-    text::{push_fmt, strip_bom},
+    text::{normalize_to_lf_with_map, push_fmt, restore_lines_preserving_endings, strip_bom},
 };
 
 /// Maximum number of cells permitted in one edited notebook.
@@ -150,7 +150,8 @@ pub fn edit_notebook_cell(
     op: &NotebookCellEditOp,
 ) -> Result<NotebookCellEditResult, EditError> {
     let stripped = strip_bom(original_json);
-    let had_trailing_nl = stripped.text.ends_with('\n');
+    let (old_lf, endings) = normalize_to_lf_with_map(stripped.text);
+    let had_trailing_nl = old_lf.ends_with('\n');
     let mut root: Value = serde_json::from_str(stripped.text).map_err(|err| {
         EditError::rejected(
             Rejection::InvalidNotebook,
@@ -341,13 +342,20 @@ pub fn edit_notebook_cell(
     };
 
     let cell_count = cells.len();
-    let mut rendered = stringify_notebook_json(&root);
+    let rendered_lf_body = stringify_notebook_json(&root);
+    let mut rendered_lf = rendered_lf_body.clone();
     if had_trailing_nl {
-        rendered.push('\n');
+        rendered_lf.push('\n');
     }
-    if stripped.had_bom {
-        rendered.insert(0, '\u{FEFF}');
-    }
+    let owned_lines: Vec<String> = rendered_lf_body.split('\n').map(str::to_owned).collect();
+    let origins: Vec<Option<usize>> = vec![None; owned_lines.len()];
+    let rendered = restore_lines_preserving_endings(
+        &owned_lines,
+        &origins,
+        had_trailing_nl,
+        &endings,
+        stripped.had_bom,
+    );
     if rendered.len() > MAX_EDIT_FILE_BYTES {
         return Err(EditError::rejected(
             Rejection::InvalidInput,
@@ -358,13 +366,11 @@ pub fn edit_notebook_cell(
         ));
     }
 
-    let old_preview_text = stripped.text.replace("\r\n", "\n");
-    let new_preview_text = strip_bom(&rendered).text.to_owned();
     let diff_preview = build_edit_diff_preview(
         path,
         path,
-        &old_preview_text,
-        &new_preview_text,
+        &old_lf,
+        &rendered_lf,
         &EditDiffPreviewOptions {
             include_enclosing_header: false,
             ..EditDiffPreviewOptions::default()

@@ -5,11 +5,13 @@
 //! semantic kinds (function, struct, enum, trait, impl, class, interface, module, etc.)
 //! and expands any interior line anchor to its tightest enclosing structural block.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
-    annotations::skip_leading_annotations, is_structural_closer_line, language::Language,
-    resolve_block_at, resolve_from,
+    MAX_HINT_LINES, annotations::skip_leading_annotations, is_structural_closer_line,
+    language::Language, resolve_block_at, resolve_from,
 };
 use crate::{
     error::{EditError, Rejection},
@@ -19,6 +21,18 @@ use crate::{
 
 /// Maximum lines scanned upward when searching for an enclosing structural block.
 const MAX_ENCLOSING_SCAN_LINES: usize = 2_000;
+
+/// Maximum cumulative lines scanned by `resolve_from` during one [`resolve_enclosing_block_at`] call.
+const MAX_ENCLOSING_WORK_LINES: usize = 65_536;
+
+/// Maximum cumulative lines scanned by `resolve_from` across all hunks in one diff preview.
+const MAX_DIFF_HEADER_WORK_LINES: usize = 16_384;
+
+/// Maximum uncached `resolve_from` probes executed across all hunks in one diff preview.
+const MAX_DIFF_HEADER_PROBES: usize = 128;
+
+/// Conservative line cost charged for non-EOF `resolve_from` rejections.
+const NON_EOF_PROBE_COST_LINES: usize = 40;
 
 /// Semantic structural classification of a resolved block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,7 +169,11 @@ pub fn resolve_enclosing_block_at(
     }
 
     let scan_start = anchor_idx.saturating_sub(MAX_ENCLOSING_SCAN_LINES);
+    let mut remaining_work = MAX_ENCLOSING_WORK_LINES;
     for idx in (scan_start..anchor_idx).rev() {
+        if remaining_work == 0 {
+            break;
+        }
         let Some(&candidate) = lines.get(idx) else {
             continue;
         };
@@ -163,7 +181,10 @@ pub fn resolve_enclosing_block_at(
         if trimmed.is_empty() || is_structural_closer_line(trimmed) {
             continue;
         }
-        let Ok(mut span) = resolve_from(&lines, idx, language) else {
+        let resolved = resolve_from(&lines, idx, language);
+        let cost = estimate_resolve_cost(idx, total, &resolved);
+        remaining_work = remaining_work.saturating_sub(cost);
+        let Ok(mut span) = resolved else {
             continue;
         };
         if span.end > span.start && span.start <= line && line <= span.end {
@@ -187,47 +208,131 @@ pub fn resolve_enclosing_block_at(
     ))
 }
 
-/// Concise enclosing structural header line (e.g. `pub fn greet(...)`) for diff hunk context.
-pub(crate) fn enclosing_header_for_line(path: &str, lf_text: &str, line: u32) -> Option<String> {
-    let lines = split_lines(lf_text).0;
-    let total = lines.len();
-    let anchor_idx = line.checked_sub(1).map(|zero| zero as usize)?;
-    if anchor_idx >= total {
-        return None;
-    }
-    let language = Language::of_path(path);
-    let scan_start = anchor_idx.saturating_sub(MAX_ENCLOSING_SCAN_LINES);
-    for idx in (scan_start..=anchor_idx).rev() {
-        let trimmed = lines.get(idx).copied().unwrap_or("").trim();
-        if trimmed.is_empty() || is_structural_closer_line(trimmed) {
-            continue;
+/// Bounded, cached enclosing declaration header resolver reused across all hunks of a diff
+/// preview so lines are never re-split per hunk and unclosed-brace files remain strictly O(N).
+pub(crate) struct EnclosingHeaderResolver<'a> {
+    lines: &'a [&'a str],
+    language: Language,
+    cache: HashMap<usize, Option<BlockSpan>>,
+    remaining_work_lines: usize,
+    remaining_probes: usize,
+}
+
+impl<'a> EnclosingHeaderResolver<'a> {
+    /// Construct a resolver over already-split `lines` for `path`.
+    #[must_use]
+    pub(crate) fn new(path: &str, lines: &'a [&'a str]) -> Self {
+        Self {
+            lines,
+            language: Language::of_path(path),
+            cache: HashMap::new(),
+            remaining_work_lines: MAX_DIFF_HEADER_WORK_LINES,
+            remaining_probes: MAX_DIFF_HEADER_PROBES,
         }
-        let Ok(span) = resolve_from(&lines, idx, language) else {
-            continue;
-        };
-        if span.end > span.start && span.start <= line && line <= span.end {
-            let kind = classify_lines_kind(&lines, span, language);
-            if matches!(
-                kind,
-                StructuralBlockKind::Function
-                    | StructuralBlockKind::Struct
-                    | StructuralBlockKind::Enum
-                    | StructuralBlockKind::Trait
-                    | StructuralBlockKind::Impl
-                    | StructuralBlockKind::Class
-                    | StructuralBlockKind::Interface
-                    | StructuralBlockKind::Module
-                    | StructuralBlockKind::Section
-            ) {
-                let decl_idx = declaration_line_index(&lines, idx, language);
-                let header = lines.get(decl_idx).copied().unwrap_or("").trim();
-                if !header.is_empty() && line_number(decl_idx) <= line {
-                    return Some(header.to_owned());
+    }
+
+    /// Concise enclosing structural header line (e.g. `pub fn greet(...)`) for diff hunk context.
+    pub(crate) fn header_for_line(&mut self, line: u32) -> Option<String> {
+        if self.language == Language::Yaml || self.lines.is_empty() {
+            return None;
+        }
+        let total = self.lines.len();
+        let anchor_idx = line.checked_sub(1).map(|zero| zero as usize)?;
+        if anchor_idx >= total {
+            return None;
+        }
+        let scan_start = anchor_idx.saturating_sub(MAX_HINT_LINES);
+        for idx in (scan_start..=anchor_idx).rev() {
+            let trimmed = self.lines.get(idx).copied().unwrap_or("").trim();
+            if !is_candidate_enclosing_header(trimmed, self.language) {
+                continue;
+            }
+            let span_opt = if let Some(&cached) = self.cache.get(&idx) {
+                cached
+            } else {
+                if self.remaining_work_lines == 0 || self.remaining_probes == 0 {
+                    return None;
+                }
+                self.remaining_probes = self.remaining_probes.saturating_sub(1);
+                let resolved = resolve_from(self.lines, idx, self.language);
+                let cost = estimate_resolve_cost(idx, total, &resolved);
+                self.remaining_work_lines = self.remaining_work_lines.saturating_sub(cost);
+                let span_val = resolved.ok();
+                self.cache.insert(idx, span_val);
+                span_val
+            };
+            if let Some(span) = span_opt {
+                if span.end > span.start && span.start <= line && line <= span.end {
+                    let kind = classify_lines_kind(self.lines, span, self.language);
+                    if is_named_enclosing_kind(kind) {
+                        let decl_idx = declaration_line_index(self.lines, idx, self.language);
+                        let header = self.lines.get(decl_idx).copied().unwrap_or("").trim();
+                        if !header.is_empty() && line_number(decl_idx) <= line {
+                            return Some(header.to_owned());
+                        }
+                    }
                 }
             }
         }
+        None
     }
-    None
+}
+
+const fn is_named_enclosing_kind(kind: StructuralBlockKind) -> bool {
+    matches!(
+        kind,
+        StructuralBlockKind::Function
+            | StructuralBlockKind::Struct
+            | StructuralBlockKind::Enum
+            | StructuralBlockKind::Trait
+            | StructuralBlockKind::Impl
+            | StructuralBlockKind::Class
+            | StructuralBlockKind::Interface
+            | StructuralBlockKind::Module
+            | StructuralBlockKind::Section
+    )
+}
+
+fn is_candidate_enclosing_header(trimmed: &str, language: Language) -> bool {
+    if trimmed.is_empty() || is_structural_closer_line(trimmed) {
+        return false;
+    }
+    match language {
+        Language::Yaml => false,
+        Language::Markdown => trimmed.starts_with('#'),
+        _ => {
+            if trimmed.ends_with(';')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || (matches!(language, Language::Python | Language::HashComments)
+                    && trimmed.starts_with('#'))
+            {
+                return false;
+            }
+            classify_declaration_header(trimmed, language).is_some_and(is_named_enclosing_kind)
+        }
+    }
+}
+
+fn estimate_resolve_cost(
+    start_idx: usize,
+    total_lines: usize,
+    resolved: &Result<BlockSpan, String>,
+) -> usize {
+    match resolved {
+        Ok(span) => (span.end as usize).saturating_sub(start_idx).max(1),
+        Err(reason) => {
+            if reason.contains("before end of file")
+                || reason.contains("has no end")
+                || reason.contains("unterminated")
+            {
+                total_lines.saturating_sub(start_idx).max(1)
+            } else {
+                NON_EOF_PROBE_COST_LINES
+            }
+        }
+    }
 }
 
 fn declaration_line_index(lines: &[&str], start_idx: usize, language: Language) -> usize {

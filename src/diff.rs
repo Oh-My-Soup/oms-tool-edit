@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    block::enclosing_header_for_line,
+    block::EnclosingHeaderResolver,
     hash::format_hashline_header,
     listing::push_numbered_lines,
     text::{push_fmt, split_lines},
@@ -316,11 +316,14 @@ pub fn build_edit_diff_preview(
     } else {
         new_path
     };
-    let header_source = if new_path == "/dev/null" {
-        old_lf
+    let header_lines = if new_path == "/dev/null" {
+        &old_lines
     } else {
-        new_lf
+        &new_lines
     };
+    let mut header_resolver = options
+        .include_enclosing_header
+        .then(|| EnclosingHeaderResolver::new(header_path, header_lines));
 
     let mut rendered = String::new();
     if old_path == "/dev/null" {
@@ -392,11 +395,9 @@ pub fn build_edit_diff_preview(
                 new_start.max(1)
             }
         });
-        let enclosing_header = if options.include_enclosing_header {
-            enclosing_header_for_line(header_path, header_source, anchor_line)
-        } else {
-            None
-        };
+        let enclosing_header = header_resolver
+            .as_mut()
+            .and_then(|resolver| resolver.header_for_line(anchor_line));
 
         let mut hunk_rendered = String::new();
         if let Some(ref header) = enclosing_header {
@@ -483,7 +484,8 @@ pub fn build_edit_diff_preview(
             emitted_lines = emitted_lines.saturating_add(1);
         }
 
-        if !preview_lines.is_empty() {
+        let hunk_emitted = !preview_lines.is_empty();
+        if hunk_emitted {
             rendered.push_str(&hunk_rendered);
             hunks.push(DiffPreviewHunk {
                 old_start,
@@ -497,7 +499,12 @@ pub fn build_edit_diff_preview(
 
         if truncated {
             let remaining_start = range_idx.saturating_add(1);
-            omitted_hunks = ranges.len().saturating_sub(remaining_start);
+            let omitted_from = if hunk_emitted {
+                remaining_start
+            } else {
+                range_idx
+            };
+            omitted_hunks = ranges.len().saturating_sub(omitted_from);
             for &(rem_start, rem_end) in ranges.get(remaining_start..).unwrap_or(&[]) {
                 omitted_lines = omitted_lines.saturating_add(rem_end.saturating_sub(rem_start));
             }
