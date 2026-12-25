@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use super::staging::OriginalFile;
 use crate::{
     error::{EditError, Rejection},
     hash::format_hashline_header,
@@ -10,7 +11,7 @@ use crate::{
     listing::{MAX_LISTED_BYTES, push_numbered_lines},
     store::EditStore,
     text::{push_fmt, split_lines},
-    types::{Cursor, Edit, PasteTarget, line_number, saturating_u32},
+    types::{BlockResolution, Cursor, Edit, PasteTarget, line_number, saturating_u32},
 };
 
 /// Maximum unseen lines revealed in a single unseen-line rejection response.
@@ -18,15 +19,23 @@ const SEEN_LINE_REVEAL_CAP: usize = 40;
 
 pub(super) fn check_seen_lines_provenance(
     path: &str,
-    lf_text: &str,
-    actual_tag: &str,
+    original: &OriginalFile,
     edits: &[Edit],
+    resolutions: &[BlockResolution],
     seen: &BTreeSet<u32>,
     store: &EditStore,
 ) -> Result<(), EditError> {
+    let lf_text = original.lf_text.as_str();
+    let actual_tag = original.tag.as_str();
     let lines = split_lines(lf_text).0;
     let total = saturating_u32(lines.len());
     let mut targeted = BTreeSet::new();
+
+    for resolution in resolutions {
+        if resolution.anchor_line >= 1 && resolution.anchor_line <= total {
+            targeted.insert(resolution.anchor_line);
+        }
+    }
 
     for edit in edits {
         match edit {

@@ -42,6 +42,18 @@ pub(super) fn is_in_the_way(
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether `ancestor` is a strict parent directory of `descendant` (`descendant` starts with
+/// `ancestor/`).
+pub(super) fn is_strict_ancestor(
+    ancestor: &RelativeResourcePath,
+    descendant: &RelativeResourcePath,
+) -> bool {
+    descendant
+        .as_str()
+        .strip_prefix(ancestor.as_str())
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Order `moves` so that `b -> c` runs before `a -> b`. A cycle such as `a <-> b` is broken by
 /// parking one of its files.
 pub(super) fn plan_moves(moves: Vec<PendingMove>) -> Result<Vec<MoveStep>, EditError> {
