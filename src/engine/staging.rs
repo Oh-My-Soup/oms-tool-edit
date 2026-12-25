@@ -157,7 +157,7 @@ pub(super) async fn stage_patch(
                 .iter()
                 .any(|vacated_path| is_strict_ancestor(vacated_path, &file.path))
         {
-            refuse_existing_new_file(&file.path, backend).await?;
+            refuse_existing_new_file(&file.path, backend, store).await?;
         }
         let file = file.render()?;
         if let Some(target) = &file.target {
@@ -211,7 +211,7 @@ impl FileEdits {
                 if defer_new_file_check {
                     (None, None, true)
                 } else {
-                    refuse_existing_new_file(&path, backend).await?;
+                    refuse_existing_new_file(&path, backend, store).await?;
                     (None, None, false)
                 }
             }
@@ -487,17 +487,25 @@ fn check_destinations(files: &[FileEdits]) -> Result<DestinationPlan, EditError>
 async fn refuse_existing_new_file(
     path: &RelativeResourcePath,
     backend: &dyn FileBackend,
+    store: &EditStore,
 ) -> Result<(), PatchExecError> {
     match load_utf8_file(path, backend).await {
-        Ok(existing) => Err(EditError::rejected(
-            Rejection::AlreadyExists,
-            format!(
-                "File `{}` already exists ({}). Read it and edit using its 4-hex tag instead of `#NEW`.",
+        Ok(existing) => {
+            store.record_snapshot(
                 path.as_str(),
-                format_hashline_header(path.as_str(), &existing.original.tag)
-            ),
-        )
-        .into()),
+                &existing.original.lf_text,
+                Some(BTreeSet::new()),
+            );
+            Err(EditError::rejected(
+                Rejection::AlreadyExists,
+                format!(
+                    "File `{}` already exists ({}). Read it and edit using its 4-hex tag instead of `#NEW`.",
+                    path.as_str(),
+                    format_hashline_header(path.as_str(), &existing.original.tag)
+                ),
+            )
+            .into())
+        }
         Err(PatchExecError::Edit(err)) if err.kind == Rejection::FileNotFound => Ok(()),
         Err(other) => Err(other),
     }

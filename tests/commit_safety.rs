@@ -1751,3 +1751,46 @@ PUT <1:
         assert_eq!(apply(&files, &store, reversed).await.unwrap_err(), expected);
     }
 }
+
+#[tokio::test]
+async fn new_file_rejection_records_empty_seen_snapshot_and_blocks_unseen_edit() {
+    let files = MemoryFiles::new(&[("a.txt", "secret-line-1\nsecret-line-2\n")]);
+    let store = EditStore::new();
+
+    // Probing an existing file with `#NEW` returns its real tag in the rejection message.
+    let probe = "[a.txt#NEW]\nPUT <1:\n+attempt\n";
+    let err = apply(&files, &store, probe).await.unwrap_err();
+    assert!(
+        err.starts_with("AlreadyExists:"),
+        "expected AlreadyExists rejection, got: {err}"
+    );
+
+    let start = err.find("[a.txt#").expect("error contains header tag");
+    let tail = err.get(start..).expect("header slice");
+    let rel_end = tail.find(']').expect("closing bracket");
+    let leaked_header = tail.get(..=rel_end).expect("complete header");
+
+    // Reusing the tag disclosed in the `#NEW` rejection must still fail provenance checks
+    // because the caller has never read any lines of `a.txt`.
+    let blind_edit = format!("{leaked_header}\nPUT 1.=1:\n+overwritten\n");
+    let edit_err = apply(&files, &store, &blind_edit).await.unwrap_err();
+    assert!(
+        edit_err.starts_with("UnseenLines:"),
+        "expected UnseenLines rejection after #NEW probe, got: {edit_err}"
+    );
+    assert_eq!(
+        files.text("a.txt").as_deref(),
+        Some("secret-line-1\nsecret-line-2\n"),
+        "file content must remain unmodified"
+    );
+
+    // Control: once the caller genuinely reads the file lines, editing with that tag succeeds.
+    store.record_read("a.txt", "secret-line-1\nsecret-line-2\n", Some(&[1, 2]));
+    apply(&files, &store, &blind_edit)
+        .await
+        .expect("edit succeeds after reading targeted lines");
+    assert_eq!(
+        files.text("a.txt").as_deref(),
+        Some("overwritten\nsecret-line-2\n")
+    );
+}
