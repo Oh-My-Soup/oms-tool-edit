@@ -1,9 +1,11 @@
-//! Applies a hashline patch to several files: everything is checked and worked out in memory
-//! (`staging`), then written with a rollback (`commit`), then reported and recorded (`report`).
+//! Applies edits to one or more files across all supported modes: everything is checked and
+//! worked out in memory (`staging` / `multi_mode`), then written with a rollback (`commit`),
+//! then reported and recorded (`report`).
 
 mod backend;
 mod commit;
 mod move_order;
+mod multi_mode;
 mod provenance;
 mod report;
 mod staging;
@@ -13,13 +15,17 @@ use oms_sdk::SdkError;
 pub(crate) use self::backend::BrokerFileBackend;
 pub use self::{
     backend::{BackendError, FileBackend, MAX_EDIT_FILE_BYTES},
+    multi_mode::{
+        EditInput, apply_edit_transactional, edit_notebook_cell_transactional,
+        preview_edit_transactional,
+    },
     report::PatchOutcome,
 };
 use self::{commit::commit_files, report::publish_files, staging::stage_patch};
 use crate::{error::EditError, store::EditStore};
 
-/// Error returned by [`apply_patch_transactional`]: either a hard security/fencing `SdkError`
-/// or a semantic/recoverable `EditError`.
+/// Error returned by [`apply_patch_transactional`] and [`apply_edit_transactional`]: either a
+/// hard security/fencing `SdkError` or a semantic/recoverable `EditError`.
 #[derive(Debug)]
 pub enum PatchExecError {
     Security(SdkError),

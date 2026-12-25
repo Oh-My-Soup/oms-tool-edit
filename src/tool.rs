@@ -2,6 +2,11 @@
 //!
 //! Mediates 100% of filesystem reads, atomic writes, renames, and deletions strictly
 //! through `ctx.host_caps` (`HostCapProxy`) with live fencing epochs.
+//!
+//! Preserves 100% backwards compatibility with Wave 1 `{ "patch": "..." }` invocations while
+//! supporting Wave 2 alternate edit modes (`hashline`, `replace`, `patch`, `sloppy`, `magic`),
+//! structured [`crate::diff::EditDiffPreview`] dry-run/post-commit previews, deterministic
+//! `auto_repair`, and structured `.ipynb` `notebook_edit` operations.
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -14,7 +19,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    engine::{BrokerFileBackend, MAX_EDIT_FILE_BYTES, PatchExecError, apply_patch_transactional},
+    diff::EditDiffPreviewOptions,
+    engine::{
+        BrokerFileBackend, EditInput, MAX_EDIT_FILE_BYTES, PatchExecError,
+        apply_edit_transactional, apply_patch_transactional, preview_edit_transactional,
+    },
+    modes::{DEFAULT_FUZZY_THRESHOLD, EditMode, EditOptions, ReplaceEdit, ReplaceRequest},
+    notebook::NotebookCellEditOp,
     store::EditStore,
 };
 
@@ -24,27 +35,47 @@ pub const EDIT_TOOL_ID: &str = "edit";
 /// Default root handle advertised in `HashlineEditTool::descriptor` and used when omitted.
 pub(crate) const DEFAULT_ROOT_HANDLE: &str = "workspace";
 
-/// Concise hashline tool instructions surfaced to LLMs via `ToolDescriptor::description`.
+/// Concise tool instructions surfaced to LLMs via `ToolDescriptor::description`.
 const HASHLINE_TOOL_DESCRIPTION: &str = "\
-Apply surgical, hash-anchored edits to workspace files using the Hashline DSL. \
-Each file section starts with `[PATH#TAG]` where `TAG` is the 4-hex snapshot tag from `read_file` \
-(or `[PATH#NEW]` to create a new file exclusively). Operations: \
-`PUT N.=M:` replace inclusive 1-indexed lines (`N.=N` for one line) with verbatim `+TEXT` rows (lone `+` for blank line, `+-`/`++` for literal leading `-`/`+`); \
-`PUT N*:` / `PUT >N*:` replace or insert after multi-line structural block N; \
-`PUT <N:` / `PUT >N:` insert before/after line N (`<1` BOF, `>$` EOF); \
-`CUT N.=M [@name]` / `CUT N* [@name]` delete & capture into anonymous or named register; \
-`PUT <N [@name]` / `PUT >N [@name]` / `PUT N.=M @name` / `PUT N* @name` paste register (no `:` and no body); \
-`REM` delete file; `MV DEST` rename/move file.";
+Apply surgical, brokered atomic edits to workspace files. Default mode (`hashline`) uses the Hashline DSL: \
+each file section starts with `[PATH#TAG]` (4-hex snapshot tag from `read_file`, or `[PATH#NEW]` to create exclusively) \
+with `PUT N.=M:`, `PUT N*:`, `PUT >N*:`, `PUT <N:`, `PUT >N:`, `PUT <1:`, `PUT >$:`, `CUT`, `REM`, `MV`. \
+Optional Wave 2 modes via `mode`: `replace` (exact/fuzzy unique `old_string`/`new_string` or `edits`), \
+`patch` (unified diff / `*** Begin Patch` multi-file hunks), `sloppy` (`@@:open`/`@@:find`/`@@:rep`), \
+and `magic` (auto-detecting format). Also supports `auto_repair`, `preview_only`, and `.ipynb` `notebook_edit`.";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditToolInput {
     #[serde(default)]
     root_handle: Option<String>,
-    patch: String,
+    #[serde(default)]
+    mode: Option<EditMode>,
+    #[serde(default)]
+    patch: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    old_string: Option<String>,
+    #[serde(default)]
+    new_string: Option<String>,
+    #[serde(default)]
+    replace_all: bool,
+    #[serde(default)]
+    edits: Option<Vec<ReplaceEdit>>,
+    #[serde(default)]
+    allow_fuzzy: Option<bool>,
+    #[serde(default)]
+    fuzzy_threshold: Option<f64>,
+    #[serde(default)]
+    auto_repair: bool,
+    #[serde(default)]
+    preview_only: bool,
+    #[serde(default)]
+    notebook_edit: Option<NotebookCellEditOp>,
 }
 
-/// Confined brokered hashline editing tool (`edit`).
+/// Confined brokered multi-mode editing tool (`edit`), defaulting to Hashline.
 #[derive(Debug, Clone)]
 pub struct HashlineEditTool {
     store: EditStore,
@@ -131,6 +162,108 @@ fn workspace_write_footprint(root_handle: ResourceHandleId) -> ConflictFootprint
     }
 }
 
+fn resolve_tool_request(input: EditToolInput) -> Result<(EditInput, EditOptions, bool), SdkError> {
+    let allow_fuzzy = input.allow_fuzzy.unwrap_or(true);
+    let fuzzy_threshold = input.fuzzy_threshold.unwrap_or(DEFAULT_FUZZY_THRESHOLD);
+
+    if let Some(op) = input.notebook_edit {
+        let path = input
+            .path
+            .filter(|val| !val.trim().is_empty())
+            .ok_or_else(|| {
+                SdkError::InvalidArgument(
+                    "invalid edit arguments: `notebook_edit` requires `path`".into(),
+                )
+            })?;
+        let options = EditOptions {
+            mode: EditMode::Hashline,
+            allow_fuzzy,
+            fuzzy_threshold,
+            auto_repair: input.auto_repair,
+            diff_preview: EditDiffPreviewOptions::default(),
+        };
+        return Ok((
+            EditInput::NotebookCell { path, op },
+            options,
+            input.preview_only,
+        ));
+    }
+
+    let has_replace_fields =
+        input.old_string.is_some() || input.new_string.is_some() || input.edits.is_some();
+    if has_replace_fields {
+        let mode = input.mode.unwrap_or(EditMode::Replace);
+        if !matches!(mode, EditMode::Replace | EditMode::Magic) {
+            return Err(SdkError::InvalidArgument(format!(
+                "invalid edit arguments: `old_string`/`edits` cannot be combined with mode `{}`",
+                mode.as_str()
+            )));
+        }
+        let path = input
+            .path
+            .filter(|val| !val.trim().is_empty())
+            .ok_or_else(|| {
+                SdkError::InvalidArgument(
+                    "invalid edit arguments: `replace` mode requires `path`".into(),
+                )
+            })?;
+        let edits = if let Some(batch) = input.edits {
+            batch
+        } else if let (Some(old_string), Some(new_string)) = (input.old_string, input.new_string) {
+            vec![ReplaceEdit {
+                old_string,
+                new_string,
+                replace_all: input.replace_all,
+            }]
+        } else {
+            return Err(SdkError::InvalidArgument(
+                "invalid edit arguments: provide both `old_string` and `new_string`, or `edits`"
+                    .into(),
+            ));
+        };
+        let options = EditOptions {
+            mode: EditMode::Replace,
+            allow_fuzzy,
+            fuzzy_threshold,
+            auto_repair: input.auto_repair,
+            diff_preview: EditDiffPreviewOptions::default(),
+        };
+        return Ok((
+            EditInput::Replace(ReplaceRequest {
+                path,
+                edits,
+                allow_fuzzy,
+                fuzzy_threshold,
+            }),
+            options,
+            input.preview_only,
+        ));
+    }
+
+    let patch = input.patch.ok_or_else(|| {
+        SdkError::InvalidArgument(
+            "invalid edit arguments: provide `patch`, `old_string`/`new_string`, `edits`, or `notebook_edit`"
+                .into(),
+        )
+    })?;
+    let mode = input.mode.unwrap_or(EditMode::Hashline);
+    let options = EditOptions {
+        mode,
+        allow_fuzzy,
+        fuzzy_threshold,
+        auto_repair: input.auto_repair,
+        diff_preview: EditDiffPreviewOptions::default(),
+    };
+    Ok((
+        EditInput::Script {
+            content: patch,
+            default_path: input.path,
+        },
+        options,
+        input.preview_only,
+    ))
+}
+
 #[async_trait]
 impl Tool for HashlineEditTool {
     fn descriptor(&self) -> ToolDescriptor {
@@ -147,13 +280,60 @@ impl Tool for HashlineEditTool {
                         "minLength": 1,
                         "description": "Opaque host-authorized workspace root handle (defaults to \"workspace\")."
                     },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["hashline", "replace", "patch", "sloppy", "magic"],
+                        "description": "Edit mode (defaults to \"hashline\")."
+                    },
                     "patch": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Hashline patch script with `[PATH#TAG]` sections and `PUT`, `CUT`, `REM`, or `MV` ops."
+                        "description": "Patch script for hashline, unified/apply_patch, sloppy, replace, or magic modes."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Relative target path for replace, single-file sloppy, or notebook_edit operations."
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": "Target snippet to replace in `replace` mode."
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement text in `replace` mode."
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace all exact occurrences in `replace` mode."
+                    },
+                    "edits": {
+                        "type": "array",
+                        "description": "Batch of `{old_string, new_string, replace_all?}` replacements."
+                    },
+                    "allow_fuzzy": {
+                        "type": "boolean",
+                        "description": "Allow bounded fuzzy matching in `replace`/`patch` modes (default true)."
+                    },
+                    "fuzzy_threshold": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 1.0,
+                        "description": "Minimum Levenshtein similarity threshold for fuzzy matches (default 0.95)."
+                    },
+                    "auto_repair": {
+                        "type": "boolean",
+                        "description": "Enable bounded deterministic anchor/whitespace auto-repair when unambiguous."
+                    },
+                    "preview_only": {
+                        "type": "boolean",
+                        "description": "Dry-run mode: compute structured diff previews without writing to disk."
+                    },
+                    "notebook_edit": {
+                        "type": "object",
+                        "description": "Structured `.ipynb` cell edit (`replace`, `insert`, or `delete`)."
                     }
-                },
-                "required": ["patch"]
+                }
             }),
             scheduling_class: SchedulingClass::Write,
             conflict_footprint: Some(workspace_write_footprint(root_handle.clone())),
@@ -198,21 +378,28 @@ impl Tool for HashlineEditTool {
             ));
         }
 
-        let input: EditToolInput = serde_json::from_value(invocation.arguments_json.clone())
+        let raw_input: EditToolInput = serde_json::from_value(invocation.arguments_json.clone())
             .map_err(|err| SdkError::InvalidArgument(format!("invalid edit arguments: {err}")))?;
 
-        let root_handle = match input.root_handle {
+        let root_handle = match raw_input.root_handle.as_deref() {
             Some(raw) => ResourceHandleId::new(raw)?,
             None => default_root_handle(),
         };
+        let is_plain_wave1_hashline = raw_input.mode.is_none()
+            && raw_input.patch.is_some()
+            && raw_input.path.is_none()
+            && raw_input.old_string.is_none()
+            && raw_input.new_string.is_none()
+            && raw_input.edits.is_none()
+            && raw_input.notebook_edit.is_none()
+            && !raw_input.auto_repair
+            && !raw_input.preview_only;
+
+        let (edit_input, options, preview_only) = resolve_tool_request(raw_input)?;
         let (lease_epoch, policy_epoch, capability_epoch) = extract_fencing_epochs(&invocation);
 
         ctx.progress
-            .emit(
-                "staging hashline patch via host capability broker",
-                None,
-                None,
-            )
+            .emit("staging edit via host capability broker", None, None)
             .await?;
 
         if ctx.cancel.is_cancelled() {
@@ -230,7 +417,53 @@ impl Tool for HashlineEditTool {
             ctx.cancel,
         );
 
-        match apply_patch_transactional(&input.patch, &backend, &self.store).await {
+        if preview_only {
+            return match preview_edit_transactional(&edit_input, &options, &backend, &self.store)
+                .await
+            {
+                Ok(previews) => {
+                    let rendered = previews
+                        .iter()
+                        .map(|preview| preview.rendered_unified.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(ToolOutput {
+                        content_blocks: vec![ContentBlock::Text { text: rendered }],
+                        details_json: json!({
+                            "preview_only": true,
+                            "mode": options.mode.as_str(),
+                            "diff_previews": previews,
+                        }),
+                        is_error: false,
+                        artifacts: Vec::new(),
+                    })
+                }
+                Err(PatchExecError::Security(sdk_err)) => Err(sdk_err),
+                Err(PatchExecError::Edit(edit_err)) => Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text {
+                        text: edit_err.message.clone(),
+                    }],
+                    details_json: json!({
+                        "error_kind": format!("{:?}", edit_err.kind),
+                        "error": edit_err.message,
+                    }),
+                    is_error: true,
+                    artifacts: Vec::new(),
+                }),
+            };
+        }
+
+        let outcome_result = if is_plain_wave1_hashline {
+            if let EditInput::Script { ref content, .. } = edit_input {
+                apply_patch_transactional(content, &backend, &self.store).await
+            } else {
+                apply_edit_transactional(&edit_input, &options, &backend, &self.store).await
+            }
+        } else {
+            apply_edit_transactional(&edit_input, &options, &backend, &self.store).await
+        };
+
+        match outcome_result {
             Ok(outcome) => {
                 // Post-commit progress notifications are best-effort: never convert an already
                 // committed edit into a tool error if the progress sink closed!
@@ -265,7 +498,14 @@ impl Tool for HashlineEditTool {
                 let mut details = json!({
                     "files": files_json,
                     "file_count": outcome.files.len(),
+                    "mode": outcome.resolved_mode().as_str(),
+                    "diff_previews": outcome.diff_previews(),
                 });
+                if !outcome.repair_notes().is_empty() {
+                    if let Some(map) = details.as_object_mut() {
+                        map.insert("repair_notes".to_owned(), json!(outcome.repair_notes()));
+                    }
+                }
                 if let Some(warning) = progress_warning {
                     if let Some(map) = details.as_object_mut() {
                         map.insert(

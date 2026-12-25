@@ -4,9 +4,14 @@ use std::collections::BTreeSet;
 
 use super::staging::StagedFile;
 use crate::{
-    diff::{format_updated_hunks, unified_diff},
+    auto_repair::RepairEditNote,
+    diff::{
+        EditDiffPreview, EditDiffPreviewOptions, build_edit_diff_preview, format_updated_hunks,
+        unified_diff,
+    },
     hash::format_hashline_header,
     listing::{MAX_LISTED_BYTES, clip_lines},
+    modes::EditMode,
     store::EditStore,
     text::push_fmt,
     types::BlockResolution,
@@ -30,15 +35,90 @@ pub(crate) struct FileOutcome {
     block_resolutions: Vec<BlockResolution>,
 }
 
-/// Complete outcome of a committed multi-file hashline patch.
+/// Complete outcome of a committed multi-file edit operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchOutcome {
     pub(crate) files: Vec<FileOutcome>,
+    pub(crate) diff_previews: Vec<EditDiffPreview>,
+    pub(crate) repair_notes: Vec<RepairEditNote>,
+    pub(crate) resolved_mode: EditMode,
     pub rendered_summary: String,
+}
+
+impl PatchOutcome {
+    /// Structured [`EditDiffPreview`]s for every changed file in this committed patch.
+    #[must_use]
+    pub fn diff_previews(&self) -> &[EditDiffPreview] {
+        &self.diff_previews
+    }
+
+    /// Deterministic auto-repair audit notes applied prior to commit, if any.
+    #[must_use]
+    pub fn repair_notes(&self) -> &[RepairEditNote] {
+        &self.repair_notes
+    }
+
+    /// Concrete [`EditMode`] that executed this edit.
+    #[must_use]
+    pub const fn resolved_mode(&self) -> EditMode {
+        self.resolved_mode
+    }
+}
+
+/// Build structured [`EditDiffPreview`]s for all staged files without mutating disk or store.
+pub(super) fn build_staged_previews(
+    files: &[StagedFile],
+    preview_options: &EditDiffPreviewOptions,
+) -> Vec<EditDiffPreview> {
+    files
+        .iter()
+        .map(|file| {
+            let from = file.path.as_str();
+            match (&file.original, &file.target) {
+                (Some(orig), None) => {
+                    build_edit_diff_preview(from, "/dev/null", &orig.lf_text, "", preview_options)
+                }
+                (None, Some(target)) => build_edit_diff_preview(
+                    "/dev/null",
+                    target.path.as_str(),
+                    "",
+                    &target.lf_text,
+                    preview_options,
+                ),
+                (Some(orig), Some(target)) => build_edit_diff_preview(
+                    from,
+                    target.path.as_str(),
+                    &orig.lf_text,
+                    &target.lf_text,
+                    preview_options,
+                ),
+                (None, None) => build_edit_diff_preview(from, from, "", "", preview_options),
+            }
+        })
+        .collect()
 }
 
 /// Describe the committed `files` and record their new versions in `store`.
 pub(super) fn publish_files(files: Vec<StagedFile>, store: &EditStore) -> PatchOutcome {
+    publish_files_with_meta(
+        files,
+        store,
+        EditMode::Hashline,
+        Vec::new(),
+        &EditDiffPreviewOptions::default(),
+    )
+}
+
+/// Describe the committed `files`, attach structured previews and repair notes, and record new
+/// versions in `store`.
+pub(super) fn publish_files_with_meta(
+    files: Vec<StagedFile>,
+    store: &EditStore,
+    resolved_mode: EditMode,
+    repair_notes: Vec<RepairEditNote>,
+    preview_options: &EditDiffPreviewOptions,
+) -> PatchOutcome {
+    let diff_previews = build_staged_previews(&files, preview_options);
     // Two files can swap their paths, so the old paths go before the new versions come.
     for file in &files {
         if file.target.is_none() || file.is_move() {
@@ -99,6 +179,9 @@ pub(super) fn publish_files(files: Vec<StagedFile>, store: &EditStore) -> PatchO
     PatchOutcome {
         rendered_summary: render_patch_summary(&outcomes),
         files: outcomes,
+        diff_previews,
+        repair_notes,
+        resolved_mode,
     }
 }
 

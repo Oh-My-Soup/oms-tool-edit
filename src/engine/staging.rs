@@ -484,7 +484,7 @@ fn check_destinations(files: &[FileEdits]) -> Result<DestinationPlan, EditError>
     })
 }
 
-async fn refuse_existing_new_file(
+pub(super) async fn refuse_existing_new_file(
     path: &RelativeResourcePath,
     backend: &dyn FileBackend,
 ) -> Result<(), PatchExecError> {
@@ -503,7 +503,7 @@ async fn refuse_existing_new_file(
     }
 }
 
-async fn refuse_existing_destination(
+pub(super) async fn refuse_existing_destination(
     from: &RelativeResourcePath,
     to: &RelativeResourcePath,
     backend: &dyn FileBackend,
@@ -523,7 +523,7 @@ async fn refuse_existing_destination(
     }
 }
 
-fn parse_file_path(raw: &str) -> Result<RelativeResourcePath, EditError> {
+pub(super) fn parse_file_path(raw: &str) -> Result<RelativeResourcePath, EditError> {
     let rel = RelativeResourcePath::parse(raw).map_err(|err| {
         EditError::rejected(
             Rejection::InvalidInput,
@@ -539,13 +539,13 @@ fn parse_file_path(raw: &str) -> Result<RelativeResourcePath, EditError> {
     Ok(rel)
 }
 
-struct LoadedFile {
-    original: OriginalFile,
-    endings: LineEndingMap,
-    had_bom: bool,
+pub(super) struct LoadedFile {
+    pub(super) original: OriginalFile,
+    pub(super) endings: LineEndingMap,
+    pub(super) had_bom: bool,
 }
 
-async fn load_utf8_file(
+pub(super) async fn load_utf8_file(
     rel: &RelativeResourcePath,
     backend: &dyn FileBackend,
 ) -> Result<LoadedFile, PatchExecError> {
@@ -606,7 +606,7 @@ async fn handle_header_only(
     }
 }
 
-fn record_and_reject_noop(path: &str, raw_patch: &str, store: &EditStore) -> EditError {
+pub(super) fn record_and_reject_noop(path: &str, raw_patch: &str, store: &EditStore) -> EditError {
     let count = store.record_noop(path, raw_patch);
     if count >= NOOP_HARD_LIMIT {
         EditError::rejected(
