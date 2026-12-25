@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Semantic rejection categories matching upstream hashline diagnostics.
+/// Semantic rejection categories matching upstream hashline and multi-mode diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
     InvalidInput,
@@ -20,6 +20,9 @@ pub enum Rejection {
     NoChange,
     NoChangeLoop,
     DestinationCollision,
+    NoMatch,
+    AmbiguousMatch,
+    InvalidNotebook,
     Apply,
     Io,
 }
