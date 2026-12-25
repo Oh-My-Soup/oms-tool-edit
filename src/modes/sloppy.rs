@@ -22,9 +22,6 @@ const MAX_SLOPPY_OPERATIONS: usize = 256;
 /// Maximum candidate combinations explored when matching elided `…` gap anchors.
 const MAX_GAP_COMBINATIONS: usize = 2_048;
 
-/// Maximum candidate spans retained per operation.
-const MAX_CANDIDATE_SPANS: usize = 64;
-
 /// Action applied to the matched sloppy anchor span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -306,7 +303,9 @@ pub fn apply_sloppy_operations(
     let mut planned: Vec<PlannedSloppyEdit> = Vec::new();
     for (op_idx, op) in operations.iter().enumerate() {
         let op_no = op_idx.saturating_add(1);
-        let candidates = locate_sloppy_anchor(&orig_lines, &norm_lines, &op.find, path, op_no)?;
+        let allow_all = matches!(op.action, SloppyAction::Replace { all: true });
+        let candidates =
+            locate_sloppy_anchor(&orig_lines, &norm_lines, &op.find, allow_all, path, op_no)?;
         if candidates.is_empty() {
             return Err(format_not_found_error(path, None, 0.0, None));
         }
@@ -368,22 +367,21 @@ pub fn apply_sloppy_operations(
         }
     }
 
-    // Sort planned edits by span start and reject overlapping edits cleanly.
+    // Sort planned edits by span start and reject any direct or transitive overlap cleanly
+    // (including insertion-vs-insertion overlaps, because every edit emits its anchor span).
     planned.sort_by_key(|edit| (edit.start_row, edit.end_row));
-    for pair in planned.windows(2) {
-        if let (Some(prev), Some(next)) = (pair.first(), pair.get(1)) {
-            let prev_is_replace = matches!(prev.action, SloppyAction::Replace { .. });
-            let next_is_replace = matches!(next.action, SloppyAction::Replace { .. });
-            if (prev_is_replace || next_is_replace) && next.start_row < prev.end_row {
-                return Err(EditError::rejected(
-                    Rejection::Overlap,
-                    format!(
-                        "Overlapping sloppy edits target line {} in `{path}`.",
-                        line_number(next.start_row)
-                    ),
-                ));
-            }
+    let mut max_end = 0usize;
+    for edit in &planned {
+        if edit.start_row < max_end {
+            return Err(EditError::rejected(
+                Rejection::Overlap,
+                format!(
+                    "Overlapping sloppy edits target line {} in `{path}`.",
+                    line_number(edit.start_row)
+                ),
+            ));
         }
+        max_end = max_end.max(edit.end_row);
     }
 
     let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len());
@@ -391,6 +389,12 @@ pub fn apply_sloppy_operations(
     let mut copied = 0usize;
 
     for edit in planned {
+        if edit.start_row < copied {
+            return Err(EditError::apply(format!(
+                "internal error: overlapping sloppy edit reached renderer at line {} in `{path}`.",
+                line_number(edit.start_row)
+            )));
+        }
         if let Some(unchanged) = orig_lines.get(copied..edit.start_row) {
             out_lines.extend(unchanged.iter().map(|line| (*line).to_owned()));
         }
@@ -460,6 +464,7 @@ fn locate_sloppy_anchor(
     orig_lines: &[&str],
     norm_lines: &[String],
     find_block: &str,
+    allow_all: bool,
     path: &str,
     op_no: usize,
 ) -> Result<Vec<(usize, usize)>, EditError> {
@@ -527,12 +532,31 @@ fn locate_sloppy_anchor(
     let mut combinations = 0usize;
     let first_hits = per_segment.first().map_or(&[][..], Vec::as_slice);
     for &(open_start, open_end) in first_hits {
-        if spans.len() >= MAX_CANDIDATE_SPANS || combinations >= MAX_GAP_COMBINATIONS {
-            break;
+        if combinations >= MAX_GAP_COMBINATIONS {
+            if !allow_all && spans.len() > 1 {
+                return Ok(spans);
+            }
+            return Err(EditError::rejected(
+                Rejection::InvalidInput,
+                format!(
+                    "Sloppy operation #{op_no} for `{path}` exceeded bounded gap-matching limit ({MAX_GAP_COMBINATIONS} combinations); provide more specific anchor lines."
+                ),
+            ));
         }
-        if let Some(best_end) = find_nearest_chain_end(&per_segment, 1, open_end, &mut combinations)
-        {
-            spans.push((open_start, best_end));
+        match find_nearest_chain_end(&per_segment, 1, open_end, &mut combinations) {
+            Ok(Some(best_end)) => spans.push((open_start, best_end)),
+            Ok(None) => {}
+            Err(()) => {
+                if !allow_all && spans.len() > 1 {
+                    return Ok(spans);
+                }
+                return Err(EditError::rejected(
+                    Rejection::InvalidInput,
+                    format!(
+                        "Sloppy operation #{op_no} for `{path}` exceeded bounded gap-matching limit ({MAX_GAP_COMBINATIONS} combinations); provide more specific anchor lines."
+                    ),
+                ));
+            }
         }
     }
     Ok(spans)
@@ -543,28 +567,28 @@ fn find_nearest_chain_end(
     seg_idx: usize,
     prev_end: usize,
     combinations: &mut usize,
-) -> Option<usize> {
+) -> Result<Option<usize>, ()> {
     let Some(hits) = per_segment.get(seg_idx) else {
-        return Some(prev_end);
+        return Ok(Some(prev_end));
     };
     for &(start, end) in hits {
         if *combinations >= MAX_GAP_COMBINATIONS {
-            return None;
+            return Err(());
         }
         if start < prev_end {
             continue;
         }
         *combinations = combinations.saturating_add(1);
         if seg_idx.saturating_add(1) == per_segment.len() {
-            return Some(end);
+            return Ok(Some(end));
         }
         if let Some(final_end) =
-            find_nearest_chain_end(per_segment, seg_idx.saturating_add(1), end, combinations)
+            find_nearest_chain_end(per_segment, seg_idx.saturating_add(1), end, combinations)?
         {
-            return Some(final_end);
+            return Ok(Some(final_end));
         }
     }
-    None
+    Ok(None)
 }
 
 fn match_segment_exact(orig_lines: &[&str], seg: &[&str]) -> Vec<(usize, usize)> {
@@ -576,9 +600,6 @@ fn match_segment_exact(orig_lines: &[&str], seg: &[&str]) -> Vec<(usize, usize)>
     for start in 0..=orig_lines.len().saturating_sub(seg_len) {
         if orig_lines.get(start..start.saturating_add(seg_len)) == Some(seg) {
             hits.push((start, start.saturating_add(seg_len)));
-            if hits.len() >= MAX_CANDIDATE_SPANS {
-                break;
-            }
         }
     }
     hits
@@ -594,9 +615,6 @@ fn match_segment_normalized(norm_lines: &[String], seg: &[&str]) -> Vec<(usize, 
     for start in 0..=norm_lines.len().saturating_sub(seg_len) {
         if norm_lines.get(start..start.saturating_add(seg_len)) == Some(seg_norm.as_slice()) {
             hits.push((start, start.saturating_add(seg_len)));
-            if hits.len() >= MAX_CANDIDATE_SPANS {
-                break;
-            }
         }
     }
     hits

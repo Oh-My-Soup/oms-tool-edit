@@ -5,19 +5,24 @@
 //! whitespace/indentation), while **strictly refusing** any ambiguous multi-match repair so
 //! code is never silently corrupted.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    block::{resolve_block_at, resolve_block_edits},
+    engine::collect_targeted_lines,
     error::{EditError, Rejection},
     hash::{file_hash, format_hashline_header},
     input::{SectionTag, parse_patch},
     modes::fuzzy::{
-        MatchFailure, adjust_block_indentation, find_unique_match, normalize_line_fuzzy,
+        MatchFailure, adjust_block_indentation, find_unique_match, format_window_limit_error,
+        normalize_line_fuzzy,
     },
     store::EditStore,
     text::{canonical_text, push_fmt, split_lines},
     tokenizer::{BlockTarget, Token},
-    types::line_number,
+    types::{line_number, saturating_u32},
 };
 
 /// Default maximum line drift tolerated when deterministically rebasing stale anchors.
@@ -125,7 +130,9 @@ impl EditAutoRepair {
     /// the prior snapshot stored in `store`.
     ///
     /// Guarantees:
-    /// - Never guesses when prior snapshot provenance is missing.
+    /// - Never guesses when prior snapshot provenance is missing or collided on a 16-bit tag.
+    /// - Enforces Wave 1 `seen_lines` provenance against the prior snapshot before rebasing.
+    /// - Verifies full block spans (opener + body + boundary resolution) for `*` block ops.
     /// - Never silently picks when >1 match exists within `max_line_drift` (even after 1-line
     ///   surrounding context disambiguation).
     /// - Verifies the rewritten patch re-parses cleanly via [`parse_patch`].
@@ -137,14 +144,28 @@ impl EditAutoRepair {
         current_lf: &str,
         store: &EditStore,
     ) -> AutoRepairOutcome {
+        self.repair_hashline_patch_with_seen(raw_patch, path, current_lf, store)
+            .0
+    }
+
+    pub(crate) fn repair_hashline_patch_with_seen(
+        &self,
+        raw_patch: &str,
+        path: &str,
+        current_lf: &str,
+        store: &EditStore,
+    ) -> (AutoRepairOutcome, Option<BTreeSet<u32>>) {
         let parsed = match parse_patch(raw_patch) {
             Ok(parsed_patch) => parsed_patch,
             Err(err) => {
-                return AutoRepairOutcome::Refused {
-                    kind: err.kind,
-                    reason: format!("Cannot auto-repair unparseable patch: {}", err.message),
-                    suggestions: Vec::new(),
-                };
+                return (
+                    AutoRepairOutcome::Refused {
+                        kind: err.kind,
+                        reason: format!("Cannot auto-repair unparseable patch: {}", err.message),
+                        suggestions: Vec::new(),
+                    },
+                    None,
+                );
             }
         };
 
@@ -154,57 +175,157 @@ impl EditAutoRepair {
             .filter(|sec| sec.path == path)
             .collect();
         if matching_sections.is_empty() {
-            return AutoRepairOutcome::Unchanged;
+            return (AutoRepairOutcome::Unchanged, None);
         }
         if matching_sections.len() > 1 {
-            return AutoRepairOutcome::Refused {
-                kind: Rejection::AmbiguousMatch,
-                reason: format!(
-                    "Auto-repair refused for `{path}`: multiple interleaved sections target the same file."
-                ),
-                suggestions: Vec::new(),
-            };
+            return (
+                AutoRepairOutcome::Refused {
+                    kind: Rejection::AmbiguousMatch,
+                    reason: format!(
+                        "Auto-repair refused for `{path}`: multiple interleaved sections target the same file."
+                    ),
+                    suggestions: Vec::new(),
+                },
+                None,
+            );
         }
         let Some(section) = matching_sections.first() else {
-            return AutoRepairOutcome::Unchanged;
+            return (AutoRepairOutcome::Unchanged, None);
         };
+        if section.is_header_only() {
+            return (AutoRepairOutcome::Unchanged, None);
+        }
 
         let old_tag = match &section.tag {
-            SectionTag::NewFile => return AutoRepairOutcome::Unchanged,
+            SectionTag::NewFile => return (AutoRepairOutcome::Unchanged, None),
             SectionTag::Hash(tag) => tag.as_str(),
         };
         let current_tag = file_hash(current_lf);
-        if old_tag == current_tag && !store.has_other_version(path, old_tag, current_lf) {
-            return AutoRepairOutcome::Unchanged;
+        if old_tag == current_tag {
+            if store.has_other_version(path, old_tag, current_lf) {
+                return (
+                    AutoRepairOutcome::Refused {
+                        kind: Rejection::TagMismatch,
+                        reason: format!(
+                            "Cannot auto-repair `{path}`: multiple versions of `{path}` shared 16-bit tag `#{old_tag}`."
+                        ),
+                        suggestions: vec![format!(
+                            "Re-read `{path}` before authoring edits against {}",
+                            format_hashline_header(path, &current_tag)
+                        )],
+                    },
+                    None,
+                );
+            }
+            return (AutoRepairOutcome::Unchanged, None);
         }
         if !self.config.allow_stale_tag_rebase {
-            return AutoRepairOutcome::Refused {
-                kind: Rejection::TagMismatch,
-                reason: format!(
-                    "Stale tag `#{old_tag}` for `{path}` (current `#{current_tag}`), and stale-tag rebasing is disabled."
-                ),
-                suggestions: vec![format!(
-                    "Update section header to {}",
-                    format_hashline_header(path, &current_tag)
-                )],
-            };
+            return (
+                AutoRepairOutcome::Refused {
+                    kind: Rejection::TagMismatch,
+                    reason: format!(
+                        "Stale tag `#{old_tag}` for `{path}` (current `#{current_tag}`), and stale-tag rebasing is disabled."
+                    ),
+                    suggestions: vec![format!(
+                        "Update section header to {}",
+                        format_hashline_header(path, &current_tag)
+                    )],
+                },
+                None,
+            );
         }
 
         let Some(prev_snap) = store.by_hash(path, old_tag) else {
-            return AutoRepairOutcome::Refused {
-                kind: Rejection::TagMismatch,
-                reason: format!(
-                    "Cannot auto-repair stale tag `#{old_tag}` for `{path}`: prior snapshot is not in session store."
-                ),
-                suggestions: vec![format!(
-                    "Re-read `{path}` and author edits against {}",
-                    format_hashline_header(path, &current_tag)
-                )],
-            };
+            return (
+                AutoRepairOutcome::Refused {
+                    kind: Rejection::TagMismatch,
+                    reason: format!(
+                        "Cannot auto-repair stale tag `#{old_tag}` for `{path}`: prior snapshot is not in session store."
+                    ),
+                    suggestions: vec![format!(
+                        "Re-read `{path}` and author edits against {}",
+                        format_hashline_header(path, &current_tag)
+                    )],
+                },
+                None,
+            );
         };
+
+        // Enforce the Wave 1 16-bit tag collision guard even when `old_tag != current_tag`.
+        if store.has_other_version(path, old_tag, &prev_snap.text) {
+            return (
+                AutoRepairOutcome::Refused {
+                    kind: Rejection::TagMismatch,
+                    reason: format!(
+                        "Cannot auto-repair stale tag `#{old_tag}` for `{path}`: multiple file versions shared tag `#{old_tag}`."
+                    ),
+                    suggestions: vec![format!(
+                        "Re-read `{path}` and author edits against {}",
+                        format_hashline_header(path, &current_tag)
+                    )],
+                },
+                None,
+            );
+        }
 
         let prev_lines = split_lines(&prev_snap.text).0;
         let curr_lines = split_lines(current_lf).0;
+
+        // Enforce Wave 1 `seen_lines` provenance against the prior snapshot BEFORE rebasing so
+        // rebasing to an unstored current tag can never bypass unseen-line protection.
+        if let Some(ref prev_seen) = prev_snap.seen_lines {
+            let ops = match section.parse_body() {
+                Ok(parsed_ops) => parsed_ops,
+                Err(err) => {
+                    return (
+                        AutoRepairOutcome::Refused {
+                            kind: err.kind,
+                            reason: err.message,
+                            suggestions: Vec::new(),
+                        },
+                        None,
+                    );
+                }
+            };
+            let (resolved_edits, resolutions) =
+                match resolve_block_edits(path, &prev_snap.text, ops.edits) {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        return (
+                            AutoRepairOutcome::Refused {
+                                kind: err.kind,
+                                reason: err.message,
+                                suggestions: Vec::new(),
+                            },
+                            None,
+                        );
+                    }
+                };
+            let prev_total = saturating_u32(prev_lines.len());
+            let targeted = collect_targeted_lines(&resolved_edits, &resolutions, prev_total);
+            let unseen: Vec<u32> = targeted
+                .into_iter()
+                .filter(|line_no| !prev_seen.contains(line_no))
+                .collect();
+            if !unseen.is_empty() {
+                return (
+                    AutoRepairOutcome::Refused {
+                        kind: Rejection::UnseenLines,
+                        reason: format!(
+                            "Auto-repair refused for `{path}`: targeted line(s) {:?} were not displayed in prior reads of `#{old_tag}`.",
+                            unseen.iter().take(12).collect::<Vec<_>>()
+                        ),
+                        suggestions: vec![format!(
+                            "Re-read `{path}` around line {} and author edits against {}",
+                            unseen.first().copied().unwrap_or(1),
+                            format_hashline_header(path, &current_tag)
+                        )],
+                    },
+                    None,
+                );
+            }
+        }
+
         let max_drift = self.config.max_line_drift as usize;
 
         let mut notes = vec![RepairEditNote {
@@ -218,6 +339,8 @@ impl EditAutoRepair {
 
         let mut line_rewrites: Vec<(u32, String)> = Vec::new();
         let mut repaired_anchor_count = 0usize;
+        let mut rebased_seen: Option<BTreeSet<u32>> =
+            prev_snap.seen_lines.as_ref().map(|_| BTreeSet::new());
 
         for token in &section.tokens {
             let Token::OpBlock {
@@ -230,26 +353,32 @@ impl EditAutoRepair {
             };
             repaired_anchor_count = repaired_anchor_count.saturating_add(1);
             if repaired_anchor_count > MAX_REPAIR_ANCHORS {
-                return AutoRepairOutcome::Refused {
-                    kind: Rejection::InvalidInput,
-                    reason: format!(
-                        "Auto-repair refused for `{path}`: section exceeds maximum of {MAX_REPAIR_ANCHORS} repairable operations."
-                    ),
-                    suggestions: Vec::new(),
-                };
+                return (
+                    AutoRepairOutcome::Refused {
+                        kind: Rejection::InvalidInput,
+                        reason: format!(
+                            "Auto-repair refused for `{path}`: section exceeds maximum of {MAX_REPAIR_ANCHORS} repairable operations."
+                        ),
+                        suggestions: Vec::new(),
+                    },
+                    None,
+                );
             }
 
             let rewritten = match self.rebase_op_target(
                 path,
                 target,
                 *had_colon,
+                &prev_snap.text,
+                current_lf,
                 &prev_lines,
                 &curr_lines,
                 max_drift,
                 &mut notes,
+                rebased_seen.as_mut(),
             ) {
                 Ok(op_line) => op_line,
-                Err(refusal) => return refusal,
+                Err(refusal) => return (refusal, None),
             };
             if let Some(new_op_line) = rewritten {
                 line_rewrites.push((*line_num, new_op_line));
@@ -273,17 +402,23 @@ impl EditAutoRepair {
 
         let repaired_patch = out_lines.join("\n");
         if let Err(err) = parse_patch(&repaired_patch) {
-            return AutoRepairOutcome::Refused {
-                kind: Rejection::Parse,
-                reason: format!("Repaired patch failed validation: {}", err.message),
-                suggestions: Vec::new(),
-            };
+            return (
+                AutoRepairOutcome::Refused {
+                    kind: Rejection::Parse,
+                    reason: format!("Repaired patch failed validation: {}", err.message),
+                    suggestions: Vec::new(),
+                },
+                None,
+            );
         }
 
-        AutoRepairOutcome::Repaired {
-            repaired_patch,
-            notes,
-        }
+        (
+            AutoRepairOutcome::Repaired {
+                repaired_patch,
+                notes,
+            },
+            rebased_seen,
+        )
     }
 
     /// Deterministically repair an exact-match miss in `Replace` mode when a single unambiguous
@@ -316,6 +451,10 @@ impl EditAutoRepair {
                 ));
             }
             Err(MatchFailure::NotFound { .. }) => {}
+            Err(MatchFailure::WindowLimitExceeded {
+                windows,
+                max_windows,
+            }) => return Err(format_window_limit_error(path, windows, max_windows)),
         }
 
         if !self.config.allow_whitespace_repair {
@@ -351,6 +490,10 @@ impl EditAutoRepair {
                 Rejection::NoMatch,
                 format!("Auto-repair found no unambiguous whitespace match in `{path}`."),
             )),
+            Err(MatchFailure::WindowLimitExceeded {
+                windows,
+                max_windows,
+            }) => Err(format_window_limit_error(path, windows, max_windows)),
             Err(MatchFailure::Ambiguous { count, lines, .. }) => Err(EditError::rejected(
                 Rejection::AmbiguousMatch,
                 format!(
@@ -362,17 +505,20 @@ impl EditAutoRepair {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "rebaser requires target metadata, old/new line tables, drift bound, and audit notes"
+        reason = "rebaser requires target metadata, old/new text and line tables, drift bound, audit notes, and seen tracking"
     )]
     fn rebase_op_target(
         &self,
         path: &str,
         target: &BlockTarget,
         had_colon: bool,
+        prev_text: &str,
+        current_lf: &str,
         prev_lines: &[&str],
         curr_lines: &[&str],
         max_drift: usize,
         notes: &mut Vec<RepairEditNote>,
+        rebased_seen: Option<&mut BTreeSet<u32>>,
     ) -> Result<Option<String>, AutoRepairOutcome> {
         let colon = if had_colon { ":" } else { "" };
         let reg_suffix = |reg: &Option<String>| match reg {
@@ -390,6 +536,9 @@ impl EditAutoRepair {
                     curr_lines,
                     max_drift,
                 )?;
+                if let Some(seen) = rebased_seen {
+                    seen.extend(new_start..=new_end);
+                }
                 record_anchor_notes(path, range.start.line, new_start, ws_repaired, notes);
                 if new_start != range.start.line || new_end != range.end.line {
                     Ok(Some(format!(
@@ -409,6 +558,9 @@ impl EditAutoRepair {
                     curr_lines,
                     max_drift,
                 )?;
+                if let Some(seen) = rebased_seen {
+                    seen.extend(new_start..=new_end);
+                }
                 record_anchor_notes(path, range.start.line, new_start, ws_repaired, notes);
                 if new_start != range.start.line || new_end != range.end.line {
                     Ok(Some(format!(
@@ -420,43 +572,55 @@ impl EditAutoRepair {
                 }
             }
             BlockTarget::Block { anchor, register } => {
-                let (new_line, _, ws_repaired) = self.relocate_span(
+                let (new_start, new_end, ws_repaired) = self.relocate_block_span(
                     path,
                     anchor.line,
-                    anchor.line,
+                    prev_text,
+                    current_lf,
                     prev_lines,
                     curr_lines,
                     max_drift,
                 )?;
-                record_anchor_notes(path, anchor.line, new_line, ws_repaired, notes);
-                Ok((new_line != anchor.line)
-                    .then(|| format!("PUT {new_line}*{}{colon}", reg_suffix(register))))
+                if let Some(seen) = rebased_seen {
+                    seen.extend(new_start..=new_end);
+                }
+                record_anchor_notes(path, anchor.line, new_start, ws_repaired, notes);
+                Ok((new_start != anchor.line)
+                    .then(|| format!("PUT {new_start}*{}{colon}", reg_suffix(register))))
             }
             BlockTarget::InsertAfterBlock { anchor, register } => {
-                let (new_line, _, ws_repaired) = self.relocate_span(
+                let (new_start, new_end, ws_repaired) = self.relocate_block_span(
                     path,
                     anchor.line,
-                    anchor.line,
+                    prev_text,
+                    current_lf,
                     prev_lines,
                     curr_lines,
                     max_drift,
                 )?;
-                record_anchor_notes(path, anchor.line, new_line, ws_repaired, notes);
-                Ok((new_line != anchor.line)
-                    .then(|| format!("PUT >{new_line}*{}{colon}", reg_suffix(register))))
+                if let Some(seen) = rebased_seen {
+                    seen.extend(new_start..=new_end);
+                }
+                record_anchor_notes(path, anchor.line, new_start, ws_repaired, notes);
+                Ok((new_start != anchor.line)
+                    .then(|| format!("PUT >{new_start}*{}{colon}", reg_suffix(register))))
             }
             BlockTarget::CutBlock { anchor, register } => {
-                let (new_line, _, ws_repaired) = self.relocate_span(
+                let (new_start, new_end, ws_repaired) = self.relocate_block_span(
                     path,
                     anchor.line,
-                    anchor.line,
+                    prev_text,
+                    current_lf,
                     prev_lines,
                     curr_lines,
                     max_drift,
                 )?;
-                record_anchor_notes(path, anchor.line, new_line, ws_repaired, notes);
-                Ok((new_line != anchor.line)
-                    .then(|| format!("CUT {new_line}*{}", reg_suffix(register))))
+                if let Some(seen) = rebased_seen {
+                    seen.extend(new_start..=new_end);
+                }
+                record_anchor_notes(path, anchor.line, new_start, ws_repaired, notes);
+                Ok((new_start != anchor.line)
+                    .then(|| format!("CUT {new_start}*{}", reg_suffix(register))))
             }
             BlockTarget::InsertBefore { anchor, register } => {
                 let (new_line, _, ws_repaired) = self.relocate_span(
@@ -467,6 +631,9 @@ impl EditAutoRepair {
                     curr_lines,
                     max_drift,
                 )?;
+                if let Some(seen) = rebased_seen {
+                    seen.insert(new_line);
+                }
                 record_anchor_notes(path, anchor.line, new_line, ws_repaired, notes);
                 Ok((new_line != anchor.line)
                     .then(|| format!("PUT <{new_line}{}{colon}", reg_suffix(register))))
@@ -480,6 +647,9 @@ impl EditAutoRepair {
                     curr_lines,
                     max_drift,
                 )?;
+                if let Some(seen) = rebased_seen {
+                    seen.insert(new_line);
+                }
                 record_anchor_notes(path, anchor.line, new_line, ws_repaired, notes);
                 Ok((new_line != anchor.line)
                     .then(|| format!("PUT >{new_line}{}{colon}", reg_suffix(register))))
@@ -489,6 +659,58 @@ impl EditAutoRepair {
             | BlockTarget::Rem
             | BlockTarget::Move { .. } => Ok(None),
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "block relocation validates full resolved block span in both prior and current snapshots"
+    )]
+    fn relocate_block_span(
+        &self,
+        path: &str,
+        anchor_line: u32,
+        prev_text: &str,
+        current_lf: &str,
+        prev_lines: &[&str],
+        curr_lines: &[&str],
+        max_drift: usize,
+    ) -> Result<(u32, u32, bool), AutoRepairOutcome> {
+        let prev_span = resolve_block_at(path, prev_text, anchor_line).map_err(|err| {
+            AutoRepairOutcome::Refused {
+                kind: err.kind,
+                reason: err.message,
+                suggestions: Vec::new(),
+            }
+        })?;
+        let (new_start, new_end, ws_repaired) = self.relocate_span(
+            path,
+            prev_span.start,
+            prev_span.end,
+            prev_lines,
+            curr_lines,
+            max_drift,
+        )?;
+        let curr_span = resolve_block_at(path, current_lf, new_start).map_err(|err| {
+            AutoRepairOutcome::Refused {
+                kind: err.kind,
+                reason: format!(
+                    "Auto-repair refused for `{path}`: relocated block at line {new_start} no longer resolves cleanly ({}).",
+                    err.message
+                ),
+                suggestions: vec![format!("Re-read `{path}` around line {new_start}.")],
+            }
+        })?;
+        if curr_span.start != new_start || curr_span.end != new_end {
+            return Err(AutoRepairOutcome::Refused {
+                kind: Rejection::AmbiguousMatch,
+                reason: format!(
+                    "Auto-repair refused for `{path}`: block at line {new_start} changed extent (expected {new_start}.={new_end}, resolved {}.={}).",
+                    curr_span.start, curr_span.end
+                ),
+                suggestions: vec![format!("Re-read `{path}` around line {new_start}.")],
+            });
+        }
+        Ok((new_start, new_end, ws_repaired))
     }
 
     fn relocate_span(

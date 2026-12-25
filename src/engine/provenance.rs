@@ -17,18 +17,12 @@ use crate::{
 /// Maximum unseen lines revealed in a single unseen-line rejection response.
 const SEEN_LINE_REVEAL_CAP: usize = 40;
 
-pub(super) fn check_seen_lines_provenance(
-    path: &str,
-    original: &OriginalFile,
+/// Collect every 1-indexed line targeted by resolved edits and block anchors within `1..=total`.
+pub(crate) fn collect_targeted_lines(
     edits: &[Edit],
     resolutions: &[BlockResolution],
-    seen: &BTreeSet<u32>,
-    store: &EditStore,
-) -> Result<(), EditError> {
-    let lf_text = original.lf_text.as_str();
-    let actual_tag = original.tag.as_str();
-    let lines = split_lines(lf_text).0;
-    let total = saturating_u32(lines.len());
+    total: u32,
+) -> BTreeSet<u32> {
     let mut targeted = BTreeSet::new();
 
     for resolution in resolutions {
@@ -69,6 +63,24 @@ pub(super) fn check_seen_lines_provenance(
         }
     }
 
+    targeted
+}
+
+pub(super) fn check_seen_lines_provenance(
+    path: &str,
+    original: &OriginalFile,
+    edits: &[Edit],
+    resolutions: &[BlockResolution],
+    seen: &BTreeSet<u32>,
+    store: &EditStore,
+    mutate_store: bool,
+) -> Result<(), EditError> {
+    let lf_text = original.lf_text.as_str();
+    let actual_tag = original.tag.as_str();
+    let lines = split_lines(lf_text).0;
+    let total = saturating_u32(lines.len());
+    let targeted = collect_targeted_lines(edits, resolutions, total);
+
     let unseen: Vec<u32> = targeted
         .into_iter()
         .filter(|line_no| !seen.contains(line_no))
@@ -94,7 +106,9 @@ pub(super) fn check_seen_lines_provenance(
     );
     let mut budget = MAX_LISTED_BYTES;
     let shown = push_numbered_lines(&mut msg, &lines, &reveal_set, |_| "", &mut budget);
-    store.record_snapshot(path, lf_text, Some(shown));
+    if mutate_store {
+        store.record_snapshot(path, lf_text, Some(shown));
+    }
 
     Err(EditError::rejected(Rejection::UnseenLines, msg))
 }
@@ -106,6 +120,7 @@ pub(super) fn build_tag_mismatch_error(
     expected_tag: &str,
     actual_tag: &str,
     store: &EditStore,
+    mutate_store: bool,
 ) -> EditError {
     let current_lines = split_lines(current_lf).0;
     let total = saturating_u32(current_lines.len());
@@ -213,9 +228,11 @@ pub(super) fn build_tag_mismatch_error(
         marker,
         &mut budget,
     );
-    store.record_snapshot(path, current_lf, Some(shown));
-    if expected_tag == actual_tag {
-        store.settle_tag(path, actual_tag, current_lf);
+    if mutate_store {
+        store.record_snapshot(path, current_lf, Some(shown));
+        if expected_tag == actual_tag {
+            store.settle_tag(path, actual_tag, current_lf);
+        }
     }
 
     EditError::rejected(Rejection::TagMismatch, msg)

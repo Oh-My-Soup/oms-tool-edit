@@ -16,7 +16,8 @@ use super::{
     report::{build_staged_previews, publish_files_with_meta},
     staging::{
         LoadedFile, StagedFile, StagedPatch, StagedTarget, load_utf8_file, parse_file_path,
-        record_and_reject_noop, refuse_existing_destination, refuse_existing_new_file, stage_patch,
+        record_and_reject_noop, refuse_existing_destination, refuse_existing_new_file,
+        stage_patch_with_options,
     },
 };
 use crate::{
@@ -30,7 +31,7 @@ use crate::{
         DetectedEditFormat, EditMode, EditOptions, ReplaceEdit, ReplaceRequest, SloppySection,
         UnifiedFilePatch, UnifiedPatchOp, apply_replace_edits, apply_sloppy_operations,
         apply_unified_hunks, detect_edit_format, parse_replace_script, parse_sloppy_sections,
-        parse_unified_or_apply_patch,
+        parse_unified_or_apply_patch, unwrap_heredoc_body,
     },
     notebook::{NotebookCellEditOp, edit_notebook_cell},
     store::{Clipboard, EditStore},
@@ -56,6 +57,13 @@ pub enum EditInput {
     },
 }
 
+/// Structured dry-run preview outcome carrying resolved mode and deterministic repair notes.
+pub(crate) struct PreviewOutcome {
+    pub(crate) diff_previews: Vec<EditDiffPreview>,
+    pub(crate) resolved_mode: EditMode,
+    pub(crate) repair_notes: Vec<RepairEditNote>,
+}
+
 /// Preview an edit against `backend` and `store` **without mutating disk or session state**,
 /// returning structured [`EditDiffPreview`]s for every file that would be changed.
 pub async fn preview_edit_transactional(
@@ -64,8 +72,26 @@ pub async fn preview_edit_transactional(
     backend: &dyn FileBackend,
     store: &EditStore,
 ) -> Result<Vec<EditDiffPreview>, PatchExecError> {
-    let (staged, _, _) = stage_edit_input(input, options, backend, store, false).await?;
-    Ok(build_staged_previews(&staged.files, &options.diff_preview))
+    Ok(preview_edit_with_meta(input, options, backend, store)
+        .await?
+        .diff_previews)
+}
+
+/// Dry-run preview returning diff previews alongside resolved concrete mode and repair notes
+/// without mutating disk or `store`.
+pub(crate) async fn preview_edit_with_meta(
+    input: &EditInput,
+    options: &EditOptions,
+    backend: &dyn FileBackend,
+    store: &EditStore,
+) -> Result<PreviewOutcome, PatchExecError> {
+    let (staged, resolved_mode, repair_notes) =
+        stage_edit_input(input, options, backend, store, false).await?;
+    Ok(PreviewOutcome {
+        diff_previews: build_staged_previews(&staged.files, &options.diff_preview),
+        resolved_mode,
+        repair_notes,
+    })
 }
 
 /// Stage, TOCTOU-verify, and commit an edit in any [`EditMode`] (or `.ipynb` cell edit)
@@ -112,7 +138,7 @@ async fn stage_edit_input(
     options: &EditOptions,
     backend: &dyn FileBackend,
     store: &EditStore,
-    record_noop: bool,
+    mutate_store: bool,
 ) -> Result<(StagedPatch, EditMode, Vec<RepairEditNote>), PatchExecError> {
     match input {
         EditInput::NotebookCell { path, op } => {
@@ -125,7 +151,7 @@ async fn stage_edit_input(
                 options.auto_repair,
                 backend,
                 store,
-                record_noop,
+                mutate_store,
             )
             .await?;
             Ok((staged, EditMode::Replace, notes))
@@ -134,6 +160,9 @@ async fn stage_edit_input(
             content,
             default_path,
         } => {
+            let unwrapped_heredoc = (options.mode == EditMode::Magic)
+                .then(|| unwrap_heredoc_body(content))
+                .flatten();
             let effective_mode = match options.mode {
                 EditMode::Magic => {
                     let detected = detect_edit_format(content, false)?;
@@ -146,20 +175,28 @@ async fn stage_edit_input(
                 }
                 explicit => explicit,
             };
+            let effective_content = unwrapped_heredoc.as_deref().unwrap_or(content.as_str());
 
             match effective_mode {
                 EditMode::Hashline => {
-                    let (effective_patch, notes) = if options.auto_repair {
-                        maybe_repair_hashline_script(content, backend, store).await?
+                    let (effective_patch, notes, repaired_seen) = if options.auto_repair {
+                        maybe_repair_hashline_script(effective_content, backend, store).await?
                     } else {
-                        (content.clone(), Vec::new())
+                        (effective_content.to_owned(), Vec::new(), HashMap::new())
                     };
-                    let staged = stage_patch(&effective_patch, backend, store).await?;
+                    let staged = stage_patch_with_options(
+                        &effective_patch,
+                        backend,
+                        store,
+                        mutate_store,
+                        &repaired_seen,
+                    )
+                    .await?;
                     Ok((staged, EditMode::Hashline, notes))
                 }
                 EditMode::Replace => {
                     let requests = parse_replace_script(
-                        content,
+                        effective_content,
                         default_path.as_deref(),
                         options.allow_fuzzy,
                         options.fuzzy_threshold,
@@ -169,28 +206,29 @@ async fn stage_edit_input(
                         options.auto_repair,
                         backend,
                         store,
-                        record_noop,
+                        mutate_store,
                     )
                     .await?;
                     Ok((staged, EditMode::Replace, notes))
                 }
                 EditMode::Patch => {
-                    let file_patches = parse_unified_or_apply_patch(content)?;
+                    let file_patches = parse_unified_or_apply_patch(effective_content)?;
                     let staged = stage_unified_patches(
                         &file_patches,
                         options.allow_fuzzy,
                         options.fuzzy_threshold,
                         backend,
                         store,
-                        record_noop,
+                        mutate_store,
                     )
                     .await?;
                     Ok((staged, EditMode::Patch, Vec::new()))
                 }
                 EditMode::Sloppy => {
-                    let sections = parse_sloppy_sections(content, default_path.as_deref())?;
+                    let sections =
+                        parse_sloppy_sections(effective_content, default_path.as_deref())?;
                     let staged =
-                        stage_sloppy_sections(&sections, backend, store, record_noop).await?;
+                        stage_sloppy_sections(&sections, backend, store, mutate_store).await?;
                     Ok((staged, EditMode::Sloppy, Vec::new()))
                 }
                 EditMode::Magic => Err(EditError::apply(
@@ -206,13 +244,14 @@ async fn maybe_repair_hashline_script(
     raw_patch: &str,
     backend: &dyn FileBackend,
     store: &EditStore,
-) -> Result<(String, Vec<RepairEditNote>), PatchExecError> {
+) -> Result<(String, Vec<RepairEditNote>, HashMap<String, BTreeSet<u32>>), PatchExecError> {
     let Ok(parsed) = parse_patch(raw_patch) else {
-        return Ok((raw_patch.to_owned(), Vec::new()));
+        return Ok((raw_patch.to_owned(), Vec::new(), HashMap::new()));
     };
     let repairer = EditAutoRepair::new(AutoRepairConfig::default());
     let mut current_patch = raw_patch.to_owned();
     let mut all_notes = Vec::new();
+    let mut repaired_seen = HashMap::new();
     let mut visited = BTreeSet::new();
 
     for section in &parsed.sections {
@@ -227,12 +266,13 @@ async fn maybe_repair_hashline_script(
             }
             Err(PatchExecError::Edit(_)) => continue,
         };
-        match repairer.repair_hashline_patch(
+        let (outcome, seen) = repairer.repair_hashline_patch_with_seen(
             &current_patch,
             rel.as_str(),
             &loaded.original.lf_text,
             store,
-        ) {
+        );
+        match outcome {
             AutoRepairOutcome::Unchanged => {}
             AutoRepairOutcome::Repaired {
                 repaired_patch,
@@ -240,13 +280,16 @@ async fn maybe_repair_hashline_script(
             } => {
                 current_patch = repaired_patch;
                 all_notes.extend(notes);
+                if let Some(rebased_lines) = seen {
+                    repaired_seen.insert(rel.as_str().to_owned(), rebased_lines);
+                }
             }
             AutoRepairOutcome::Refused { kind, reason, .. } => {
                 return Err(EditError::rejected(kind, reason).into());
             }
         }
     }
-    Ok((current_patch, all_notes))
+    Ok((current_patch, all_notes, repaired_seen))
 }
 
 async fn stage_replace_requests(

@@ -13,6 +13,7 @@ pub(crate) mod sloppy;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::magic::unwrap_heredoc_body;
 pub use self::{
     fuzzy::{DEFAULT_FUZZY_THRESHOLD, MIN_FUZZY_THRESHOLD, levenshtein_within, similarity_score},
     magic::{DetectedEditFormat, MagicDetection, detect_edit_format},

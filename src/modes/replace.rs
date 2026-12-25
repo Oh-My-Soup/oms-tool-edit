@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::fuzzy::{
     DEFAULT_FUZZY_THRESHOLD, MatchFailure, adjust_block_indentation, find_all_exact_bytes,
-    find_unique_match, format_ambiguity_error, format_not_found_error, line_number_at_byte,
-    validate_fuzzy_threshold,
+    find_unique_match, format_ambiguity_error, format_not_found_error, format_window_limit_error,
+    line_number_at_byte, validate_fuzzy_threshold,
 };
 use crate::{
     error::{EditError, Rejection},
@@ -129,6 +129,10 @@ pub fn apply_replace_edits(
                                 closest_similarity,
                                 closest_preview.as_deref(),
                             ),
+                            MatchFailure::WindowLimitExceeded {
+                                windows,
+                                max_windows,
+                            } => format_window_limit_error(path, windows, max_windows),
                         },
                     )?;
                     let adjusted =
@@ -183,6 +187,10 @@ pub fn apply_replace_edits(
                         closest_similarity,
                         closest_preview.as_deref(),
                     ),
+                    MatchFailure::WindowLimitExceeded {
+                        windows,
+                        max_windows,
+                    } => format_window_limit_error(path, windows, max_windows),
                 }
             })?;
 
@@ -274,6 +282,14 @@ fn parse_replace_json(
         .or_else(|| default_path.map(str::to_owned))
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| EditError::parse("Replace JSON payload requires a non-empty `path`."))?;
+
+    if parsed.edits.is_some()
+        && (parsed.old_string.is_some() || parsed.new_string.is_some() || parsed.replace_all)
+    {
+        return Err(EditError::parse(
+            "Replace JSON payload cannot combine `edits` with `old_string`, `new_string`, or `replace_all`.",
+        ));
+    }
 
     let edits = if let Some(batch) = parsed.edits {
         batch

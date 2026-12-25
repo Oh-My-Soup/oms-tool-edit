@@ -12,7 +12,10 @@ mod staging;
 
 use oms_sdk::SdkError;
 
-pub(crate) use self::backend::BrokerFileBackend;
+pub(crate) use self::{
+    backend::BrokerFileBackend, multi_mode::preview_edit_with_meta,
+    provenance::collect_targeted_lines,
+};
 pub use self::{
     backend::{BackendError, FileBackend, MAX_EDIT_FILE_BYTES},
     multi_mode::{

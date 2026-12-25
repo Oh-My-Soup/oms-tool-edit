@@ -19,6 +19,12 @@ pub const MIN_FUZZY_THRESHOLD: f64 = 0.50;
 /// Minimum confidence margin required for one fuzzy match to dominate a close runner-up.
 pub(crate) const DOMINANT_FUZZY_DELTA: f64 = 0.08;
 
+/// Confidence assigned to trailing-whitespace + Unicode normalized matches.
+pub(crate) const TRIM_END_FUZZY_CONFIDENCE: f64 = 0.99;
+
+/// Confidence assigned to full whitespace/indentation + Unicode normalized matches.
+pub(crate) const WHITESPACE_FUZZY_CONFIDENCE: f64 = 0.98;
+
 /// Maximum character count accepted for bounded Levenshtein evaluation.
 const MAX_FUZZY_CHARS: usize = 16_384;
 
@@ -64,6 +70,10 @@ pub(crate) enum MatchFailure {
         closest_line: Option<u32>,
         closest_similarity: f64,
         closest_preview: Option<String>,
+    },
+    WindowLimitExceeded {
+        windows: usize,
+        max_windows: usize,
     },
 }
 
@@ -366,7 +376,7 @@ pub(crate) fn find_unique_match(
         });
     }
 
-    if !allow_fuzzy {
+    if !allow_fuzzy || threshold >= 1.0 {
         let (closest_line, closest_similarity, closest_preview) =
             find_closest_window_hint(content, needle);
         return Err(MatchFailure::NotFound {
@@ -389,15 +399,18 @@ pub(crate) fn find_unique_match(
         });
     }
 
+    let window_count = ranges.len().saturating_sub(win_len).saturating_add(1);
+    if window_count > MAX_FUZZY_WINDOWS {
+        return Err(MatchFailure::WindowLimitExceeded {
+            windows: window_count,
+            max_windows: MAX_FUZZY_WINDOWS,
+        });
+    }
+
     let content_lines: Vec<&str> = ranges
         .iter()
         .map(|&(start, end)| content.get(start..end).unwrap_or(""))
         .collect();
-    let window_count = ranges
-        .len()
-        .saturating_sub(win_len)
-        .saturating_add(1)
-        .min(MAX_FUZZY_WINDOWS);
 
     // Pass 2a: trailing-whitespace + Unicode normalized line-block match.
     let needle_trim_end: Vec<String> = needle_lines
@@ -408,50 +421,60 @@ pub(crate) fn find_unique_match(
         .iter()
         .map(|line| normalize_line_trim_end(line))
         .collect();
-    let trim_end_hits: Vec<usize> = (0..window_count)
-        .filter(|&start| {
-            content_trim_end.get(start..start.saturating_add(win_len))
-                == Some(needle_trim_end.as_slice())
-        })
-        .collect();
-    if let Some(result) = resolve_window_hits(
-        content,
-        &ranges,
-        &trim_end_hits,
-        win_len,
-        needle_has_trailing_nl,
-        0.99,
-    ) {
-        return result;
+    if threshold <= TRIM_END_FUZZY_CONFIDENCE {
+        let trim_end_hits: Vec<usize> = (0..window_count)
+            .filter(|&start| {
+                content_trim_end.get(start..start.saturating_add(win_len))
+                    == Some(needle_trim_end.as_slice())
+            })
+            .collect();
+        if let Some(result) = resolve_window_hits(
+            content,
+            &ranges,
+            &trim_end_hits,
+            win_len,
+            needle_has_trailing_nl,
+            TRIM_END_FUZZY_CONFIDENCE,
+        ) {
+            return result;
+        }
     }
 
     // Pass 2b: whitespace/indentation + Unicode normalized line-block match.
-    let needle_norm: Vec<String> = needle_lines
-        .iter()
-        .map(|line| normalize_line_fuzzy(line))
-        .collect();
-    let content_norm: Vec<String> = content_lines
-        .iter()
-        .map(|line| normalize_line_fuzzy(line))
-        .collect();
-    let norm_hits: Vec<usize> = (0..window_count)
-        .filter(|&start| {
-            content_norm.get(start..start.saturating_add(win_len)) == Some(needle_norm.as_slice())
-        })
-        .collect();
-    if let Some(result) = resolve_window_hits(
-        content,
-        &ranges,
-        &norm_hits,
-        win_len,
-        needle_has_trailing_nl,
-        0.98,
-    ) {
-        return result;
-    }
+    let (needle_for_dp, content_for_dp) = if threshold <= WHITESPACE_FUZZY_CONFIDENCE {
+        let needle_norm: Vec<String> = needle_lines
+            .iter()
+            .map(|line| normalize_line_fuzzy(line))
+            .collect();
+        let content_norm: Vec<String> = content_lines
+            .iter()
+            .map(|line| normalize_line_fuzzy(line))
+            .collect();
+        let norm_hits: Vec<usize> = (0..window_count)
+            .filter(|&start| {
+                content_norm.get(start..start.saturating_add(win_len))
+                    == Some(needle_norm.as_slice())
+            })
+            .collect();
+        if let Some(result) = resolve_window_hits(
+            content,
+            &ranges,
+            &norm_hits,
+            win_len,
+            needle_has_trailing_nl,
+            WHITESPACE_FUZZY_CONFIDENCE,
+        ) {
+            return result;
+        }
+        (needle_norm, content_norm)
+    } else {
+        // Above WHITESPACE_FUZZY_CONFIDENCE, preserve indentation during Levenshtein scoring so
+        // indentation drift cannot bypass the caller's threshold via normalization.
+        (needle_trim_end, content_trim_end)
+    };
 
-    // Pass 2c: bounded sliding-window Levenshtein similarity over normalized blocks.
-    let needle_joined = needle_norm.join("\n");
+    // Pass 2c: bounded sliding-window Levenshtein similarity.
+    let needle_joined = needle_for_dp.join("\n");
     if needle_joined.trim().is_empty() || needle_joined.chars().count() > MAX_FUZZY_CHARS {
         return Err(MatchFailure::NotFound {
             closest_line: None,
@@ -463,7 +486,7 @@ pub(crate) fn find_unique_match(
     let mut scored: Vec<(usize, f64)> = Vec::new();
     let mut best_below: Option<(usize, f64)> = None;
     for start in 0..window_count {
-        let Some(slice) = content_norm.get(start..start.saturating_add(win_len)) else {
+        let Some(slice) = content_for_dp.get(start..start.saturating_add(win_len)) else {
             continue;
         };
         let candidate = slice.join("\n");
@@ -792,4 +815,18 @@ pub(crate) fn format_not_found_error(
         msg.push_str(preview);
     }
     EditError::rejected(Rejection::NoMatch, msg)
+}
+
+/// Format a fail-closed rejection when a file exceeds the bounded fuzzy sliding-window limit.
+pub(crate) fn format_window_limit_error(
+    path: &str,
+    windows: usize,
+    max_windows: usize,
+) -> EditError {
+    EditError::rejected(
+        Rejection::NoMatch,
+        format!(
+            "Target text not found exactly in `{path}`, and fuzzy matching requires {windows} candidate windows (exceeds bounded limit of {max_windows}). Provide an exact match or use line-anchored hashline edits."
+        ),
+    )
 }

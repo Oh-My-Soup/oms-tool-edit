@@ -4,9 +4,9 @@ use super::{UnifiedDiffHunk, UnifiedHunkLine};
 use crate::{
     error::{EditError, Rejection},
     modes::fuzzy::{
-        DOMINANT_FUZZY_DELTA, build_line_previews, format_ambiguity_error, leading_whitespace,
-        normalize_line_fuzzy, normalize_line_trim_end, similarity_at_least,
-        validate_fuzzy_threshold,
+        DOMINANT_FUZZY_DELTA, TRIM_END_FUZZY_CONFIDENCE, WHITESPACE_FUZZY_CONFIDENCE,
+        build_line_previews, format_ambiguity_error, leading_whitespace, normalize_line_fuzzy,
+        normalize_line_trim_end, similarity_at_least, validate_fuzzy_threshold,
     },
     text::split_lines,
     types::{line_number, saturating_u32},
@@ -14,6 +14,13 @@ use crate::{
 
 /// Maximum sliding windows evaluated during fuzzy hunk placement.
 const MAX_HUNK_WINDOWS: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LastHunkLineKind {
+    Context,
+    Remove,
+    Add,
+}
 
 #[derive(Debug)]
 struct PlannedHunk {
@@ -50,7 +57,7 @@ pub fn apply_unified_hunks(
         let hunk_no = hunk_idx.saturating_add(1);
         let mut old_seq: Vec<&str> = Vec::new();
         let mut new_seq: Vec<String> = Vec::new();
-        let mut last_kind_add = false;
+        let mut last_kind: Option<LastHunkLineKind> = None;
         let mut override_trailing_nl: Option<bool> = None;
 
         for item in &hunk.lines {
@@ -58,23 +65,25 @@ pub fn apply_unified_hunks(
                 UnifiedHunkLine::Context(text) => {
                     old_seq.push(text.as_str());
                     new_seq.push(text.clone());
-                    last_kind_add = false;
+                    last_kind = Some(LastHunkLineKind::Context);
                 }
                 UnifiedHunkLine::Remove(text) => {
                     old_seq.push(text.as_str());
-                    last_kind_add = false;
+                    last_kind = Some(LastHunkLineKind::Remove);
                 }
                 UnifiedHunkLine::Add(text) => {
                     new_seq.push(text.clone());
-                    last_kind_add = true;
+                    last_kind = Some(LastHunkLineKind::Add);
                 }
-                UnifiedHunkLine::NoNewlineAtEof => {
-                    if last_kind_add {
+                UnifiedHunkLine::NoNewlineAtEof => match last_kind {
+                    Some(LastHunkLineKind::Add | LastHunkLineKind::Context) => {
                         override_trailing_nl = Some(false);
-                    } else {
+                    }
+                    Some(LastHunkLineKind::Remove) => {
                         override_trailing_nl = Some(true);
                     }
-                }
+                    None => {}
+                },
             }
         }
 
@@ -99,9 +108,12 @@ pub fn apply_unified_hunks(
         // Optional `@@ context header` narrows search start if uniquely located.
         let mut effective_floor = search_floor;
         if let Some(ref header_text) = hunk.header {
-            if let Some(header_row) =
-                find_header_anchor(&orig_lines, header_text, search_floor, allow_fuzzy)
-            {
+            if let Some(header_row) = find_header_anchor(
+                &orig_lines,
+                header_text,
+                search_floor,
+                allow_fuzzy && threshold < 1.0,
+            ) {
                 effective_floor = header_row;
             }
         }
@@ -149,6 +161,7 @@ pub fn apply_unified_hunks(
     let mut changed_spans: Vec<(u32, u32)> = Vec::new();
     let mut copied = 0usize;
     let mut trailing_nl = orig_trailing_nl;
+    let mut trailing_nl_overridden = false;
 
     for item in planned {
         if let Some(unchanged) = orig_lines.get(copied..item.start_row) {
@@ -163,6 +176,7 @@ pub fn apply_unified_hunks(
         if copied >= orig_lines.len() {
             if let Some(flag) = item.override_trailing_nl {
                 trailing_nl = flag;
+                trailing_nl_overridden = true;
             }
         }
     }
@@ -171,7 +185,7 @@ pub fn apply_unified_hunks(
         out_lines.extend(tail.iter().map(|line| (*line).to_owned()));
     }
 
-    if orig_lines.is_empty() && !out_lines.is_empty() && !trailing_nl {
+    if orig_lines.is_empty() && !out_lines.is_empty() && !trailing_nl && !trailing_nl_overridden {
         trailing_nl = true;
     }
 
@@ -331,10 +345,12 @@ fn locate_hunk_sequence(
         }
     }
 
-    if !allow_fuzzy {
+    if !allow_fuzzy || threshold >= 1.0 {
         return Err(EditError::rejected(
             Rejection::NoMatch,
-            format!("Hunk #{hunk_no} did not match `{path}` exactly (fuzzy matching disabled)."),
+            format!(
+                "Hunk #{hunk_no} did not match `{path}` exactly (fuzzy matching disabled or threshold == 1.0)."
+            ),
         ));
     }
 
@@ -343,74 +359,96 @@ fn locate_hunk_sequence(
         .iter()
         .map(|line| normalize_line_trim_end(line))
         .collect();
-    let trim_hits = collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
-        slice
-            .iter()
-            .zip(&old_trim)
-            .all(|(&actual, expected)| normalize_line_trim_end(actual) == *expected)
-    });
-    if let Some(chosen) = pick_hunk_candidate(&trim_hits, hint_idx, hunk.end_of_file, max_start) {
-        return Ok((chosen, new_seq.to_vec()));
-    }
-    if trim_hits.len() > 1 {
-        let lines: Vec<u32> = trim_hits.iter().map(|&idx| line_number(idx)).collect();
-        let previews = build_line_previews(lf_text, &lines);
-        return Err(format_ambiguity_error(
-            path,
-            trim_hits.len(),
-            &lines,
-            &previews,
-            true,
-        ));
+    if threshold <= TRIM_END_FUZZY_CONFIDENCE {
+        let trim_hits = collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
+            slice
+                .iter()
+                .zip(&old_trim)
+                .all(|(&actual, expected)| normalize_line_trim_end(actual) == *expected)
+        });
+        if let Some(chosen) = pick_hunk_candidate(&trim_hits, hint_idx, hunk.end_of_file, max_start)
+        {
+            return Ok((chosen, new_seq.to_vec()));
+        }
+        if trim_hits.len() > 1 {
+            let lines: Vec<u32> = trim_hits.iter().map(|&idx| line_number(idx)).collect();
+            let previews = build_line_previews(lf_text, &lines);
+            return Err(format_ambiguity_error(
+                path,
+                trim_hits.len(),
+                &lines,
+                &previews,
+                true,
+            ));
+        }
     }
 
     // Tier 3: whitespace/indentation normalized match (adjusts added lines' base indentation).
-    let old_norm: Vec<String> = old_seq
-        .iter()
-        .map(|line| normalize_line_fuzzy(line))
-        .collect();
-    let norm_hits = collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
-        slice
+    let use_whitespace_norm = threshold <= WHITESPACE_FUZZY_CONFIDENCE;
+    let needle_joined = if use_whitespace_norm {
+        let old_norm: Vec<String> = old_seq
             .iter()
-            .zip(&old_norm)
-            .all(|(&actual, expected)| normalize_line_fuzzy(actual) == *expected)
-    });
-    if let Some(chosen) = pick_hunk_candidate(&norm_hits, hint_idx, hunk.end_of_file, max_start) {
-        let actual_slice = orig_lines
-            .get(chosen..chosen.saturating_add(seq_len))
-            .unwrap_or(&[]);
-        let adjusted = align_hunk_indent(old_seq, actual_slice, new_seq);
-        return Ok((chosen, adjusted));
-    }
-    if norm_hits.len() > 1 {
-        let lines: Vec<u32> = norm_hits.iter().map(|&idx| line_number(idx)).collect();
-        let previews = build_line_previews(lf_text, &lines);
-        return Err(format_ambiguity_error(
-            path,
-            norm_hits.len(),
-            &lines,
-            &previews,
-            true,
+            .map(|line| normalize_line_fuzzy(line))
+            .collect();
+        let norm_hits = collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
+            slice
+                .iter()
+                .zip(&old_norm)
+                .all(|(&actual, expected)| normalize_line_fuzzy(actual) == *expected)
+        });
+        if let Some(chosen) = pick_hunk_candidate(&norm_hits, hint_idx, hunk.end_of_file, max_start)
+        {
+            let actual_slice = orig_lines
+                .get(chosen..chosen.saturating_add(seq_len))
+                .unwrap_or(&[]);
+            let adjusted = align_hunk_indent(old_seq, actual_slice, new_seq);
+            return Ok((chosen, adjusted));
+        }
+        if norm_hits.len() > 1 {
+            let lines: Vec<u32> = norm_hits.iter().map(|&idx| line_number(idx)).collect();
+            let previews = build_line_previews(lf_text, &lines);
+            return Err(format_ambiguity_error(
+                path,
+                norm_hits.len(),
+                &lines,
+                &previews,
+                true,
+            ));
+        }
+        old_norm.join("\n")
+    } else {
+        old_trim.join("\n")
+    };
+
+    // Tier 4: bounded Levenshtein fuzzy sequence match (fail closed when window count exceeds limit).
+    let window_limit = max_start.saturating_sub(search_floor).saturating_add(1);
+    if window_limit > MAX_HUNK_WINDOWS {
+        return Err(EditError::rejected(
+            Rejection::NoMatch,
+            format!(
+                "Hunk #{hunk_no} in `{path}` requires {window_limit} fuzzy windows (maximum is {MAX_HUNK_WINDOWS}); provide exact context or narrower hunk anchors."
+            ),
         ));
     }
-
-    // Tier 4: bounded Levenshtein fuzzy sequence match.
-    let needle_joined = old_norm.join("\n");
-    let window_limit = max_start
-        .saturating_sub(search_floor)
-        .saturating_add(1)
-        .min(MAX_HUNK_WINDOWS);
     let mut scored: Vec<(usize, f64)> = Vec::new();
     for offset in 0..window_limit {
         let start = search_floor.saturating_add(offset);
         let Some(slice) = orig_lines.get(start..start.saturating_add(seq_len)) else {
             continue;
         };
-        let candidate = slice
-            .iter()
-            .map(|line| normalize_line_fuzzy(line))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let candidate = if use_whitespace_norm {
+            slice
+                .iter()
+                .map(|line| normalize_line_fuzzy(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            slice
+                .iter()
+                .map(|line| normalize_line_trim_end(line))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         if let Some(score) = similarity_at_least(&needle_joined, &candidate, threshold) {
             scored.push((start, score));
         }

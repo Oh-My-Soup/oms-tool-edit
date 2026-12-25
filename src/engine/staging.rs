@@ -88,11 +88,25 @@ pub(super) async fn stage_patch(
     backend: &dyn FileBackend,
     store: &EditStore,
 ) -> Result<StagedPatch, PatchExecError> {
+    let empty_seen = HashMap::new();
+    stage_patch_with_options(raw_patch, backend, store, true, &empty_seen).await
+}
+
+/// Check a patch against the files it names, controlling whether session `store` may be
+/// mutated on rejection/no-op paths (`false` for dry-run previews) and optionally carrying
+/// rebased seen-line provenance from deterministic auto-repair.
+pub(super) async fn stage_patch_with_options(
+    raw_patch: &str,
+    backend: &dyn FileBackend,
+    store: &EditStore,
+    mutate_store: bool,
+    repaired_seen: &HashMap<String, BTreeSet<u32>>,
+) -> Result<StagedPatch, PatchExecError> {
     let mut sections = Vec::new();
     for section in parse_patch(raw_patch)?.sections {
         let path = parse_file_path(&section.path)?;
         if section.is_header_only() {
-            return Err(handle_header_only(&path, backend, store).await);
+            return Err(handle_header_only(&path, backend, store, mutate_store).await);
         }
         let ops = section.parse_body()?;
         sections.push((path, section, ops));
@@ -121,9 +135,17 @@ pub(super) async fn stage_patch(
                 && maybe_vacated
                     .iter()
                     .any(|candidate| is_strict_ancestor(candidate, &path));
-            let file =
-                FileEdits::open(path, &section, defer_new_check, &mut budget, backend, store)
-                    .await?;
+            let file = FileEdits::open(
+                path,
+                &section,
+                defer_new_check,
+                &mut budget,
+                backend,
+                store,
+                mutate_store,
+                repaired_seen,
+            )
+            .await?;
             index_by_path.insert(file.path.as_str().to_owned(), files.len());
             files.push(file);
             files.len().saturating_sub(1)
@@ -131,7 +153,7 @@ pub(super) async fn stage_patch(
         let Some(file) = files.get_mut(index) else {
             return Err(EditError::apply("internal error: missing staged file").into());
         };
-        file.add_section(ops, &mut clipboard, &mut budget, store)?;
+        file.add_section(ops, &mut clipboard, &mut budget, store, mutate_store)?;
     }
     clipboard.check_limits()?;
 
@@ -162,7 +184,19 @@ pub(super) async fn stage_patch(
         let file = file.render()?;
         if let Some(target) = &file.target {
             if !file.is_move() && !file.content_changes() {
-                return Err(record_and_reject_noop(file.path.as_str(), raw_patch, store).into());
+                let err = if mutate_store {
+                    record_and_reject_noop(file.path.as_str(), raw_patch, store)
+                } else {
+                    EditError::rejected(
+                        Rejection::NoChange,
+                        format!(
+                            "Edits to `{}` parsed and applied cleanly, but produced no change: payload rows are byte-identical to the targeted lines. Re-read `{}` before issuing another edit.",
+                            file.path.as_str(),
+                            file.path.as_str()
+                        ),
+                    )
+                };
+                return Err(err.into());
             }
             if file.is_move()
                 && !plan
@@ -198,6 +232,10 @@ struct FileEdits {
 
 impl FileEdits {
     /// Load the file that the first section of a path names, and check its tag.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "staging open threads explicit budget, backend, store, dry-run flag, and rebased seen provenance"
+    )]
     async fn open(
         path: RelativeResourcePath,
         section: &PatchSection,
@@ -205,6 +243,8 @@ impl FileEdits {
         budget: &mut ByteBudget,
         backend: &dyn FileBackend,
         store: &EditStore,
+        mutate_store: bool,
+        repaired_seen: &HashMap<String, BTreeSet<u32>>,
     ) -> Result<Self, PatchExecError> {
         let (loaded, prior_seen, deferred_new_file_check) = match &section.tag {
             SectionTag::NewFile => {
@@ -231,15 +271,24 @@ impl FileEdits {
                         expected_tag,
                         &current.tag,
                         store,
+                        mutate_store,
                     )
                     .into());
                 }
-                let known = store.by_hash(path.as_str(), expected_tag);
-                (
-                    Some(loaded),
-                    known.and_then(|known| known.seen_lines),
-                    false,
-                )
+                let known_seen = store
+                    .by_hash(path.as_str(), expected_tag)
+                    .and_then(|known| known.seen_lines);
+                let effective_seen = match (known_seen, repaired_seen.get(path.as_str())) {
+                    (Some(existing), Some(rebased)) => {
+                        let mut merged = (*existing).clone();
+                        merged.extend(rebased.iter().copied());
+                        Some(Arc::new(merged))
+                    }
+                    (Some(existing), None) => Some(existing),
+                    (None, Some(rebased)) => Some(Arc::new(rebased.clone())),
+                    (None, None) => None,
+                };
+                (Some(loaded), effective_seen, false)
             }
         };
         Ok(Self {
@@ -261,6 +310,7 @@ impl FileEdits {
         clipboard: &mut Clipboard,
         budget: &mut ByteBudget,
         store: &EditStore,
+        mutate_store: bool,
     ) -> Result<(), EditError> {
         if self.loaded.is_none() && !ops.file_ops.is_empty() {
             return Err(EditError::parse(format!(
@@ -292,6 +342,7 @@ impl FileEdits {
                 &resolutions,
                 seen,
                 store,
+                mutate_store,
             )?;
         }
         for edit in &edits {
@@ -589,10 +640,13 @@ async fn handle_header_only(
     rel: &RelativeResourcePath,
     backend: &dyn FileBackend,
     store: &EditStore,
+    mutate_store: bool,
 ) -> PatchExecError {
     match load_utf8_file(rel, backend).await {
         Ok(LoadedFile { original, .. }) => {
-            store.record_snapshot(rel.as_str(), &original.lf_text, Some(BTreeSet::new()));
+            if mutate_store {
+                store.record_snapshot(rel.as_str(), &original.lf_text, Some(BTreeSet::new()));
+            }
             PatchExecError::Edit(EditError::rejected(
                 Rejection::HeaderOnly,
                 format!(

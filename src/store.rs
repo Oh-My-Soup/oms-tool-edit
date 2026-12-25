@@ -312,20 +312,22 @@ impl EditStore {
     /// Whether `tag` was given out for a version of `path` other than `lf_text`. A patch with this
     /// tag can be meant for that version.
     pub(crate) fn has_other_version(&self, path: &str, tag: &str, lf_text: &str) -> bool {
+        let upper = tag.to_ascii_uppercase();
         let version = version_id(lf_text);
         self.lock().paths.get(path).is_some_and(|hist| {
             hist.issued_tags
                 .iter()
-                .any(|issued| issued.tag == tag && issued.version != version)
+                .any(|issued| issued.tag == upper && issued.version != version)
         })
     }
 
     /// From now on `tag` only stands for `lf_text`, because a refusal has just shown it.
     pub(crate) fn settle_tag(&self, path: &str, tag: &str, lf_text: &str) {
+        let upper = tag.to_ascii_uppercase();
         let version = version_id(lf_text);
         if let Some(hist) = self.lock().paths.get_mut(path) {
             hist.issued_tags
-                .retain(|issued| issued.tag != tag || issued.version == version);
+                .retain(|issued| issued.tag != upper || issued.version == version);
         }
     }
 

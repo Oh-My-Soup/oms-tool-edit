@@ -41,8 +41,12 @@ pub fn detect_edit_format(
         });
     }
 
-    let normalized = canonical_text(raw_input);
-    let trimmed = normalized.trim();
+    let unwrapped = unwrap_heredoc_body(raw_input);
+    let effective = match unwrapped {
+        Some(body) => body,
+        None => canonical_text(raw_input),
+    };
+    let trimmed = effective.trim();
     if trimmed.is_empty() {
         return Err(EditError::rejected(
             Rejection::InvalidInput,
@@ -50,8 +54,7 @@ pub fn detect_edit_format(
         ));
     }
 
-    // Strip optional shell heredoc wrapper (`<<EOF` ... `EOF`).
-    let lines: Vec<&str> = strip_heredoc_lines(trimmed);
+    let lines: Vec<&str> = effective.split('\n').collect();
     let first_non_empty = lines
         .iter()
         .copied()
@@ -60,22 +63,27 @@ pub fn detect_edit_format(
     let first_trimmed = first_non_empty.trim();
 
     let has_codex_file_header = lines.iter().any(|line| {
-        let cur = line.trim();
-        cur.starts_with("*** Add File:")
-            || cur.starts_with("*** Update File:")
-            || cur.starts_with("*** Delete File:")
+        line.starts_with("*** Add File:")
+            || line.starts_with("*** Update File:")
+            || line.starts_with("*** Delete File:")
     });
-    let has_hashline_header = lines
+    // Require column-0 `[path#TAG]` when checking for mixed headers inside diffs so unified/Codex
+    // context lines like ` [src/lib.rs#ABCD]` are never mistaken for hashline section headers.
+    let has_unindented_hashline_header = lines
+        .iter()
+        .any(|line| is_hashline_section_header(line.trim_end()));
+    let has_any_hashline_header = lines
         .iter()
         .any(|line| is_hashline_section_header(line.trim()));
-    let has_sloppy_header = lines.iter().any(|line| {
-        let cur = line.trim_start();
-        cur.starts_with("@@:open ") || cur == "@@:find"
-    });
+    let has_sloppy_header = lines
+        .iter()
+        .any(|line| line.starts_with("@@:open ") || *line == "@@:find");
     let has_unified_diff = lines.iter().any(|line| line.starts_with("diff --git "))
         || (lines.iter().any(|line| line.starts_with("--- "))
             && lines.iter().any(|line| line.starts_with("+++ "))
-            && lines.iter().any(|line| line.starts_with("@@ ")));
+            && lines
+                .iter()
+                .any(|line| *line == "@@" || line.starts_with("@@ ")));
     let has_search_replace = lines
         .iter()
         .any(|line| matches!(line.trim(), "<<<<<<< SEARCH" | "<<<<<<<"))
@@ -86,7 +94,7 @@ pub fn detect_edit_format(
 
     // 1. Codex `*** Begin Patch` vs Hashline `*** Begin Patch` envelope.
     if first_trimmed == "*** Begin Patch" {
-        if has_codex_file_header && has_hashline_header {
+        if has_codex_file_header && has_unindented_hashline_header {
             return Err(EditError::parse(
                 "Ambiguous magic input: mixes Codex `*** Update/Add/Delete File:` headers with Hashline `[path#TAG]` headers.",
             ));
@@ -97,7 +105,7 @@ pub fn detect_edit_format(
                 reason: "detected Codex `*** Begin Patch` multi-file patch envelope".to_owned(),
             });
         }
-        if has_hashline_header {
+        if has_any_hashline_header {
             return Ok(MagicDetection {
                 format: DetectedEditFormat::Hashline,
                 reason: "detected Hashline `[path#TAG]` patch inside `*** Begin Patch` envelope"
@@ -112,9 +120,9 @@ pub fn detect_edit_format(
     // 2. Standard unified diff (`diff --git` or `---`/`+++`/`@@`).
     if first_trimmed.starts_with("diff --git ")
         || first_trimmed.starts_with("--- ")
-        || (has_unified_diff && !has_hashline_header && !has_sloppy_header)
+        || (has_unified_diff && !has_unindented_hashline_header && !has_sloppy_header)
     {
-        if has_hashline_header {
+        if has_unindented_hashline_header {
             return Err(EditError::parse(
                 "Ambiguous magic input: mixes unified diff headers with Hashline `[path#TAG]` sections.",
             ));
@@ -125,12 +133,16 @@ pub fn detect_edit_format(
         });
     }
 
-    // 3. Codex file headers without wrapper? Still reject unless unambiguous `*** Begin Patch`,
-    //    or route cleanly to Patch if it starts with `*** Add/Update/Delete File:`.
+    // 3. Codex file headers without wrapper: route cleanly to Patch unless mixed with Hashline.
     if first_trimmed.starts_with("*** Add File:")
         || first_trimmed.starts_with("*** Update File:")
         || first_trimmed.starts_with("*** Delete File:")
     {
+        if has_unindented_hashline_header {
+            return Err(EditError::parse(
+                "Ambiguous magic input: mixes Codex file directives with Hashline `[path#TAG]` sections.",
+            ));
+        }
         return Ok(MagicDetection {
             format: DetectedEditFormat::Patch,
             reason: "detected apply_patch file directive headers".to_owned(),
@@ -185,19 +197,29 @@ pub fn detect_edit_format(
     ))
 }
 
-fn strip_heredoc_lines(trimmed: &str) -> Vec<&str> {
-    let lines: Vec<&str> = trimmed.split('\n').collect();
-    if lines.len() >= 2 {
-        let first = lines.first().copied().unwrap_or("").trim();
-        let last = lines.last().copied().unwrap_or("").trim();
-        if matches!(first, "<<EOF" | "<<'EOF'" | "<<\"EOF\"") && last == "EOF" {
-            return lines
-                .get(1..lines.len().saturating_sub(1))
-                .unwrap_or(&[])
-                .to_vec();
-        }
+/// Strip an outer shell heredoc wrapper (`<<EOF`, `<<'EOF'`, or `<<"EOF"` ... `EOF`) if
+/// present, returning the normalized inner body with trailing newline preserved.
+pub(crate) fn unwrap_heredoc_body(raw: &str) -> Option<String> {
+    let normalized = canonical_text(raw);
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let first_idx = lines.iter().position(|line| !line.trim().is_empty())?;
+    let last_idx = lines.iter().rposition(|line| !line.trim().is_empty())?;
+    if last_idx <= first_idx {
+        return None;
     }
-    lines
+    let first = lines.get(first_idx).copied().unwrap_or("").trim();
+    let last = lines.get(last_idx).copied().unwrap_or("").trim();
+    if matches!(first, "<<EOF" | "<<'EOF'" | "<<\"EOF\"") && last == "EOF" {
+        let inner = lines
+            .get(first_idx.saturating_add(1)..last_idx)
+            .unwrap_or(&[]);
+        let mut out = inner.join("\n");
+        if !inner.is_empty() {
+            out.push('\n');
+        }
+        return Some(out);
+    }
+    None
 }
 
 fn is_hashline_section_header(trimmed: &str) -> bool {

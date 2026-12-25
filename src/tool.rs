@@ -22,7 +22,7 @@ use crate::{
     diff::EditDiffPreviewOptions,
     engine::{
         BrokerFileBackend, EditInput, MAX_EDIT_FILE_BYTES, PatchExecError,
-        apply_edit_transactional, apply_patch_transactional, preview_edit_transactional,
+        apply_edit_transactional, apply_patch_transactional, preview_edit_with_meta,
     },
     modes::{DEFAULT_FUZZY_THRESHOLD, EditMode, EditOptions, ReplaceEdit, ReplaceRequest},
     notebook::NotebookCellEditOp,
@@ -167,6 +167,21 @@ fn resolve_tool_request(input: EditToolInput) -> Result<(EditInput, EditOptions,
     let fuzzy_threshold = input.fuzzy_threshold.unwrap_or(DEFAULT_FUZZY_THRESHOLD);
 
     if let Some(op) = input.notebook_edit {
+        if input.mode.is_some()
+            || input.patch.is_some()
+            || input.old_string.is_some()
+            || input.new_string.is_some()
+            || input.edits.is_some()
+            || input.replace_all
+            || input.allow_fuzzy.is_some()
+            || input.fuzzy_threshold.is_some()
+            || input.auto_repair
+        {
+            return Err(SdkError::InvalidArgument(
+                "invalid edit arguments: `notebook_edit` cannot be combined with `mode`, `patch`, `old_string`/`new_string`/`edits`, `replace_all`, `allow_fuzzy`, `fuzzy_threshold`, or `auto_repair`"
+                    .into(),
+            ));
+        }
         let path = input
             .path
             .filter(|val| !val.trim().is_empty())
@@ -189,9 +204,25 @@ fn resolve_tool_request(input: EditToolInput) -> Result<(EditInput, EditOptions,
         ));
     }
 
-    let has_replace_fields =
-        input.old_string.is_some() || input.new_string.is_some() || input.edits.is_some();
+    let has_replace_fields = input.old_string.is_some()
+        || input.new_string.is_some()
+        || input.edits.is_some()
+        || input.replace_all;
     if has_replace_fields {
+        if input.patch.is_some() {
+            return Err(SdkError::InvalidArgument(
+                "invalid edit arguments: `patch` cannot be combined with `old_string`, `new_string`, `edits`, or `replace_all`"
+                    .into(),
+            ));
+        }
+        if input.edits.is_some()
+            && (input.old_string.is_some() || input.new_string.is_some() || input.replace_all)
+        {
+            return Err(SdkError::InvalidArgument(
+                "invalid edit arguments: `edits` cannot be combined with `old_string`, `new_string`, or `replace_all`"
+                    .into(),
+            ));
+        }
         let mode = input.mode.unwrap_or(EditMode::Replace);
         if !matches!(mode, EditMode::Replace | EditMode::Magic) {
             return Err(SdkError::InvalidArgument(format!(
@@ -418,22 +449,31 @@ impl Tool for HashlineEditTool {
         );
 
         if preview_only {
-            return match preview_edit_transactional(&edit_input, &options, &backend, &self.store)
-                .await
+            return match preview_edit_with_meta(&edit_input, &options, &backend, &self.store).await
             {
-                Ok(previews) => {
-                    let rendered = previews
+                Ok(preview_outcome) => {
+                    let rendered = preview_outcome
+                        .diff_previews
                         .iter()
                         .map(|preview| preview.rendered_unified.as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let mut details = json!({
+                        "preview_only": true,
+                        "mode": preview_outcome.resolved_mode.as_str(),
+                        "diff_previews": preview_outcome.diff_previews,
+                    });
+                    if !preview_outcome.repair_notes.is_empty() {
+                        if let Some(map) = details.as_object_mut() {
+                            map.insert(
+                                "repair_notes".to_owned(),
+                                json!(preview_outcome.repair_notes),
+                            );
+                        }
+                    }
                     Ok(ToolOutput {
                         content_blocks: vec![ContentBlock::Text { text: rendered }],
-                        details_json: json!({
-                            "preview_only": true,
-                            "mode": options.mode.as_str(),
-                            "diff_previews": previews,
-                        }),
+                        details_json: details,
                         is_error: false,
                         artifacts: Vec::new(),
                     })

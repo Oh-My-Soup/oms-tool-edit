@@ -337,14 +337,56 @@ fn parse_standard_unified_diff(lines: &[&str]) -> Result<Vec<UnifiedFilePatch>, 
         }
 
         let body_start = cursor;
+        let mut in_counted_hunk = false;
+        let mut remaining_old = 0usize;
+        let mut remaining_new = 0usize;
         while let Some(&inner) = lines.get(cursor) {
-            if inner.starts_with("diff --git ")
-                || (inner.starts_with("--- ")
-                    && lines
-                        .get(cursor.saturating_add(1))
-                        .is_some_and(|next| next.starts_with("+++ ")))
+            if inner.starts_with("diff --git ") {
+                break;
+            }
+            if in_counted_hunk && (remaining_old > 0 || remaining_new > 0) {
+                if inner.starts_with(' ') || inner.is_empty() {
+                    remaining_old = remaining_old.saturating_sub(1);
+                    remaining_new = remaining_new.saturating_sub(1);
+                    cursor = cursor.saturating_add(1);
+                    continue;
+                }
+                if inner.starts_with('-') {
+                    remaining_old = remaining_old.saturating_sub(1);
+                    cursor = cursor.saturating_add(1);
+                    continue;
+                }
+                if inner.starts_with('+') {
+                    remaining_new = remaining_new.saturating_sub(1);
+                    cursor = cursor.saturating_add(1);
+                    continue;
+                }
+                if inner.starts_with("\\ No newline at end of file") {
+                    cursor = cursor.saturating_add(1);
+                    continue;
+                }
+            }
+
+            if inner.starts_with("--- ")
+                && lines
+                    .get(cursor.saturating_add(1))
+                    .is_some_and(|next| next.starts_with("+++ "))
+                && looks_like_unified_file_header_pair(lines, cursor)
             {
                 break;
+            }
+
+            if inner == "@@" || inner.starts_with("@@ ") {
+                let parsed_hdr = parse_hunk_header(inner);
+                if let (Some(old_c), Some(new_c)) = (parsed_hdr.old_count, parsed_hdr.new_count) {
+                    in_counted_hunk = true;
+                    remaining_old = old_c as usize;
+                    remaining_new = new_c as usize;
+                } else {
+                    in_counted_hunk = false;
+                    remaining_old = 0;
+                    remaining_new = 0;
+                }
             }
             cursor = cursor.saturating_add(1);
         }
@@ -454,18 +496,48 @@ fn clean_diff_path(raw: &str, strip_prefix: &str) -> String {
         .to_owned()
 }
 
+fn looks_like_unified_file_header_pair(lines: &[&str], cursor: usize) -> bool {
+    let old_line = lines.get(cursor).copied().unwrap_or("");
+    let new_line = lines.get(cursor.saturating_add(1)).copied().unwrap_or("");
+    if old_line.trim() == "--- /dev/null" || new_line.trim() == "+++ /dev/null" {
+        return true;
+    }
+    let next_non_empty = lines
+        .get(cursor.saturating_add(2)..)
+        .unwrap_or(&[])
+        .iter()
+        .copied()
+        .find(|line| !line.trim().is_empty());
+    match next_non_empty {
+        None => true,
+        Some(line) => {
+            line == "@@"
+                || line.starts_with("@@ ")
+                || line.starts_with("diff --git ")
+                || line.starts_with("--- ")
+        }
+    }
+}
+
 fn parse_hunk_lines(body: &[&str], path: &str) -> Result<Vec<UnifiedDiffHunk>, EditError> {
     let mut hunks: Vec<UnifiedDiffHunk> = Vec::new();
     let mut current: Option<UnifiedDiffHunk> = None;
+    let mut seen_old = 0usize;
+    let mut seen_new = 0usize;
+    let mut pending_empty = 0usize;
 
     for &raw_line in body {
         if raw_line.trim() == "*** End of File" {
+            pending_empty = 0;
             if let Some(hunk) = current.as_mut() {
                 hunk.end_of_file = true;
             }
             continue;
         }
         if raw_line == "@@" || raw_line.starts_with("@@ ") {
+            pending_empty = 0;
+            seen_old = 0;
+            seen_new = 0;
             if let Some(finished) = current.take() {
                 hunks.push(finished);
             }
@@ -474,7 +546,29 @@ fn parse_hunk_lines(body: &[&str], path: &str) -> Result<Vec<UnifiedDiffHunk>, E
         }
         if raw_line.starts_with("\\ No newline at end of file") {
             if let Some(hunk) = current.as_mut() {
+                for _ in 0..pending_empty {
+                    hunk.lines.push(UnifiedHunkLine::Context(String::new()));
+                }
+                pending_empty = 0;
                 hunk.lines.push(UnifiedHunkLine::NoNewlineAtEof);
+            }
+            continue;
+        }
+        if raw_line.is_empty() {
+            let Some(hunk) = current.as_mut() else {
+                continue;
+            };
+            if let (Some(old_c), Some(new_c)) = (hunk.old_count, hunk.new_count) {
+                if seen_old < old_c as usize || seen_new < new_c as usize {
+                    // Standard diff tools sometimes strip the single space on empty context lines.
+                    hunk.lines.push(UnifiedHunkLine::Context(String::new()));
+                    seen_old = seen_old.saturating_add(1);
+                    seen_new = seen_new.saturating_add(1);
+                }
+            } else {
+                // Defer empty lines in uncounted hunks: keep if more hunk body lines follow,
+                // discard if they are trailing blank separators between hunks/file sections.
+                pending_empty = pending_empty.saturating_add(1);
             }
             continue;
         }
@@ -492,20 +586,26 @@ fn parse_hunk_lines(body: &[&str], path: &str) -> Result<Vec<UnifiedDiffHunk>, E
             end_of_file: false,
         });
 
-        if let Some(rest) = raw_line.strip_prefix(' ') {
-            hunk.lines.push(UnifiedHunkLine::Context(rest.to_owned()));
+        let parsed_line = if let Some(rest) = raw_line.strip_prefix(' ') {
+            seen_old = seen_old.saturating_add(1);
+            seen_new = seen_new.saturating_add(1);
+            UnifiedHunkLine::Context(rest.to_owned())
         } else if let Some(rest) = raw_line.strip_prefix('-') {
-            hunk.lines.push(UnifiedHunkLine::Remove(rest.to_owned()));
+            seen_old = seen_old.saturating_add(1);
+            UnifiedHunkLine::Remove(rest.to_owned())
         } else if let Some(rest) = raw_line.strip_prefix('+') {
-            hunk.lines.push(UnifiedHunkLine::Add(rest.to_owned()));
-        } else if raw_line.is_empty() {
-            // Standard diff tools sometimes strip the single space on empty context lines.
-            hunk.lines.push(UnifiedHunkLine::Context(String::new()));
+            seen_new = seen_new.saturating_add(1);
+            UnifiedHunkLine::Add(rest.to_owned())
         } else {
             return Err(EditError::parse(format!(
                 "Invalid diff line `{raw_line}` in patch for `{path}` (expected ` `, `-`, `+`, or `@@`)."
             )));
+        };
+        for _ in 0..pending_empty {
+            hunk.lines.push(UnifiedHunkLine::Context(String::new()));
         }
+        pending_empty = 0;
+        hunk.lines.push(parsed_line);
     }
 
     if let Some(finished) = current {
