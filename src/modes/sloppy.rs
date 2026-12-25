@@ -11,6 +11,7 @@ use super::fuzzy::{
     leading_whitespace, line_byte_ranges, normalize_unicode_char,
 };
 use crate::{
+    engine::MAX_EDIT_FILE_BYTES,
     error::{EditError, Rejection},
     text::canonical_text,
     types::{line_number, saturating_u32},
@@ -289,6 +290,16 @@ pub fn apply_sloppy_operations(
         ));
     }
 
+    if lf_text.len() > MAX_EDIT_FILE_BYTES {
+        return Err(EditError::rejected(
+            Rejection::InvalidInput,
+            format!(
+                "Sloppy input for `{path}` ({} bytes) exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes).",
+                lf_text.len()
+            ),
+        ));
+    }
+
     let had_trailing_nl = lf_text.ends_with('\n');
     let ranges = line_byte_ranges(lf_text);
     let orig_lines: Vec<&str> = ranges
@@ -301,6 +312,7 @@ pub fn apply_sloppy_operations(
         .collect();
 
     let mut planned: Vec<PlannedSloppyEdit> = Vec::new();
+    let mut planned_replacement_bytes: usize = 0;
     for (op_idx, op) in operations.iter().enumerate() {
         let op_no = op_idx.saturating_add(1);
         let allow_all = matches!(op.action, SloppyAction::Replace { all: true });
@@ -350,12 +362,24 @@ pub fn apply_sloppy_operations(
                     align_insertion_indent(&op.find, target_indent, &op.body)
                 }
             };
-            let replacement_lines = if matches!(op.action, SloppyAction::Replace { .. })
-                && adjusted.is_empty()
+            let replacement_lines: Vec<String> = if matches!(
+                op.action,
+                SloppyAction::Replace { .. }
+            ) && adjusted.is_empty()
                 && op.body.is_empty()
             {
                 Vec::new()
             } else {
+                planned_replacement_bytes =
+                    planned_replacement_bytes.saturating_add(adjusted.len());
+                if planned_replacement_bytes > MAX_EDIT_FILE_BYTES {
+                    return Err(EditError::rejected(
+                        Rejection::InvalidInput,
+                        format!(
+                            "Sloppy edits for `{path}` exceed maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+                        ),
+                    ));
+                }
                 adjusted.split('\n').map(str::to_owned).collect()
             };
             planned.push(PlannedSloppyEdit {
@@ -385,8 +409,27 @@ pub fn apply_sloppy_operations(
     }
 
     let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len());
+    let mut out_bytes: usize = 0;
     let mut changed_spans: Vec<(u32, u32)> = Vec::new();
     let mut copied = 0usize;
+
+    let push_bounded = |out: &mut Vec<String>,
+                        bytes: &mut usize,
+                        line: String|
+     -> Result<(), EditError> {
+        let extra = line.len().saturating_add(usize::from(!out.is_empty()));
+        *bytes = bytes.saturating_add(extra);
+        if *bytes > MAX_EDIT_FILE_BYTES {
+            return Err(EditError::rejected(
+                Rejection::InvalidInput,
+                format!(
+                    "Sloppy output for `{path}` exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+                ),
+            ));
+        }
+        out.push(line);
+        Ok(())
+    };
 
     for edit in planned {
         if edit.start_row < copied {
@@ -396,26 +439,38 @@ pub fn apply_sloppy_operations(
             )));
         }
         if let Some(unchanged) = orig_lines.get(copied..edit.start_row) {
-            out_lines.extend(unchanged.iter().map(|line| (*line).to_owned()));
+            for &line in unchanged {
+                push_bounded(&mut out_lines, &mut out_bytes, line.to_owned())?;
+            }
         }
         let before_len = out_lines.len();
         match edit.action {
             SloppyAction::Replace { .. } => {
-                out_lines.extend(edit.replacement_lines);
+                for line in edit.replacement_lines {
+                    push_bounded(&mut out_lines, &mut out_bytes, line)?;
+                }
                 copied = edit.end_row;
             }
             SloppyAction::InsertBefore => {
-                out_lines.extend(edit.replacement_lines);
+                for line in edit.replacement_lines {
+                    push_bounded(&mut out_lines, &mut out_bytes, line)?;
+                }
                 if let Some(anchor_slice) = orig_lines.get(edit.start_row..edit.end_row) {
-                    out_lines.extend(anchor_slice.iter().map(|line| (*line).to_owned()));
+                    for &line in anchor_slice {
+                        push_bounded(&mut out_lines, &mut out_bytes, line.to_owned())?;
+                    }
                 }
                 copied = edit.end_row;
             }
             SloppyAction::InsertAfter => {
                 if let Some(anchor_slice) = orig_lines.get(edit.start_row..edit.end_row) {
-                    out_lines.extend(anchor_slice.iter().map(|line| (*line).to_owned()));
+                    for &line in anchor_slice {
+                        push_bounded(&mut out_lines, &mut out_bytes, line.to_owned())?;
+                    }
                 }
-                out_lines.extend(edit.replacement_lines);
+                for line in edit.replacement_lines {
+                    push_bounded(&mut out_lines, &mut out_bytes, line)?;
+                }
                 copied = edit.end_row;
             }
         }
@@ -425,7 +480,9 @@ pub fn apply_sloppy_operations(
     }
 
     if let Some(tail) = orig_lines.get(copied..) {
-        out_lines.extend(tail.iter().map(|line| (*line).to_owned()));
+        for &line in tail {
+            push_bounded(&mut out_lines, &mut out_bytes, line.to_owned())?;
+        }
     }
 
     let mut result = out_lines.join("\n");

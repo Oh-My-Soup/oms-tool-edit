@@ -127,6 +127,7 @@ pub(super) fn build_tag_mismatch_error(
     let authored_anchors = section.collect_anchor_lines();
 
     let previous = store.by_hash(path, expected_tag);
+    let already_tracked = store.by_hash(path, actual_tag).is_some();
     let other_paths: Vec<String> = store
         .paths_with_hash(expected_tag)
         .into_iter()
@@ -134,6 +135,31 @@ pub(super) fn build_tag_mismatch_error(
         .collect();
     let recognized_stale =
         previous.is_some() || (other_paths.is_empty() && store.issued_hash(path, expected_tag));
+
+    // Never disclose an untracked file's real 4-hex tag during a non-mutating dry-run preview:
+    // without recording a seen-lines snapshot in `store`, leaking the tag would allow a follow-up
+    // real edit to skip seen-lines provenance checks.
+    if !mutate_store && !already_tracked {
+        let msg = if expected_tag == actual_tag {
+            format!(
+                "Two versions of `{path}` share this tag; re-read `{path}` or run a non-preview edit to reconcile."
+            )
+        } else if !other_paths.is_empty() && previous.is_none() {
+            format!(
+                "Hashline tag mismatch for `{path}`: expected `#{expected_tag}` (which was issued for `{}`). Read `{path}` before editing (dry-run preview does not disclose tags for unread files).",
+                other_paths.join("`, `")
+            )
+        } else if recognized_stale {
+            format!(
+                "Stale hashline tag for `{path}`: `#{expected_tag}` is outdated. Re-read `{path}` before editing (dry-run preview does not disclose tags for unread files)."
+            )
+        } else {
+            format!(
+                "Unknown hashline tag for `{path}`: expected `#{expected_tag}` does not match the current file. Read `{path}` before editing (dry-run preview does not disclose tags for unread files)."
+            )
+        };
+        return EditError::rejected(Rejection::TagMismatch, msg);
+    }
 
     let mut msg = String::new();
     if expected_tag == actual_tag {

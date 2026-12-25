@@ -484,7 +484,7 @@ async fn stage_unified_patches(
                     .iter()
                     .any(|vac| is_strict_ancestor(vac, &src) || vac == &src)
                 {
-                    refuse_existing_new_file(&src, backend, store).await?;
+                    refuse_existing_new_file(&src, backend, store, record_noop).await?;
                 }
                 let content_lf = entry.create_content.as_deref().unwrap_or("");
                 let total_lines = saturating_u32(split_lines(content_lf).0.len());

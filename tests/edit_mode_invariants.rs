@@ -1378,3 +1378,270 @@ async fn tool_rejects_conflicting_arguments_reports_preview_metadata_and_preserv
     let parsed_nb: Value = serde_json::from_str(&saved_nb).unwrap();
     assert_eq!(parsed_nb["cells"][0]["source"], json!(["x = 42\n"]));
 }
+
+#[tokio::test]
+async fn preview_only_neither_discloses_unseen_file_tags_nor_mutates_edit_store() {
+    let content = "secret_alpha = 1\nsecret_beta = 2\n";
+    let real_tag = file_hash(content);
+    let wrong_tag = if real_tag == "0000" { "1111" } else { "0000" };
+    let backend = MemoryBackend::new(&[("secret.txt", content)]);
+    let store = EditStore::new();
+    let hashline_opts = EditOptions::with_mode(EditMode::Hashline);
+    let patch_opts = EditOptions::with_mode(EditMode::Patch);
+
+    // 1. Dry-run tag mismatch on unread file must not leak real tag, file lines, or populate store.
+    let mismatch_script = format!("[secret.txt#{wrong_tag}]\nPUT 1.=1:\n+pwned\n");
+    let mismatch_err = preview_edit_transactional(
+        &EditInput::Script {
+            content: mismatch_script,
+            default_path: None,
+        },
+        &hashline_opts,
+        &backend,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    match mismatch_err {
+        PatchExecError::Edit(err) => {
+            assert_eq!(err.kind, Rejection::TagMismatch);
+            assert!(
+                !err.message.contains(&real_tag),
+                "preview tag mismatch leaked real tag `{real_tag}`: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("secret_alpha"),
+                "preview tag mismatch leaked unseen file lines: {}",
+                err.message
+            );
+        }
+        PatchExecError::Security(other) => panic!("expected TagMismatch, got Security({other:?})"),
+    }
+    assert!(store.by_hash("secret.txt", &real_tag).is_none());
+
+    // 2. Dry-run header-only on unread file must not leak real tag or populate store.
+    let header_only_script = format!("[secret.txt#{wrong_tag}]\n");
+    let header_err = preview_edit_transactional(
+        &EditInput::Script {
+            content: header_only_script,
+            default_path: None,
+        },
+        &hashline_opts,
+        &backend,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    match header_err {
+        PatchExecError::Edit(err) => {
+            assert_eq!(err.kind, Rejection::HeaderOnly);
+            assert!(
+                !err.message.contains(&real_tag),
+                "preview header-only leaked real tag `{real_tag}`: {}",
+                err.message
+            );
+        }
+        PatchExecError::Security(other) => panic!("expected HeaderOnly, got Security({other:?})"),
+    }
+    assert!(store.by_hash("secret.txt", &real_tag).is_none());
+
+    // 3. Dry-run `#NEW` on existing unread file must neither mutate store nor leak real tag.
+    let new_script = "[secret.txt#NEW]\nPUT <1:\n+overwrite\n".to_owned();
+    let new_err = preview_edit_transactional(
+        &EditInput::Script {
+            content: new_script,
+            default_path: None,
+        },
+        &hashline_opts,
+        &backend,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    match new_err {
+        PatchExecError::Edit(err) => {
+            assert_eq!(err.kind, Rejection::AlreadyExists);
+            assert!(
+                !err.message.contains(&real_tag),
+                "preview #NEW leaked real tag `{real_tag}`: {}",
+                err.message
+            );
+        }
+        PatchExecError::Security(other) => {
+            panic!("expected AlreadyExists, got Security({other:?})")
+        }
+    }
+    assert!(store.by_hash("secret.txt", &real_tag).is_none());
+
+    // 4. Dry-run Codex `*** Add File:` on existing unread file must not mutate store or leak tag.
+    let add_patch = "*** Begin Patch\n*** Add File: secret.txt\n+overwrite\n*** End Patch\n";
+    let add_err = preview_edit_transactional(
+        &EditInput::Script {
+            content: add_patch.to_owned(),
+            default_path: None,
+        },
+        &patch_opts,
+        &backend,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    match add_err {
+        PatchExecError::Edit(err) => {
+            assert_eq!(err.kind, Rejection::AlreadyExists);
+            assert!(
+                !err.message.contains(&real_tag),
+                "preview Add File leaked real tag `{real_tag}`: {}",
+                err.message
+            );
+        }
+        PatchExecError::Security(other) => {
+            panic!("expected AlreadyExists, got Security({other:?})")
+        }
+    }
+    assert!(store.by_hash("secret.txt", &real_tag).is_none());
+
+    // 5. Same invariant holds through `HashlineEditTool::execute` with `preview_only: true`.
+    let ws = TempWorkspace::new("preview-oracle");
+    fs::write(ws.dir.join("secret.txt"), content).unwrap();
+    let (fence, broker) = make_broker(&ws.dir);
+    let tool_store = EditStore::new();
+    let tool = HashlineEditTool::with_store(tool_store.clone());
+    let tool_out = tool
+        .execute(
+            make_tool_invocation(
+                json!({
+                    "mode": "hashline",
+                    "patch": format!("[secret.txt#{wrong_tag}]\nPUT 1.=1:\n+pwned\n"),
+                    "preview_only": true
+                }),
+                &fence,
+            ),
+            make_ctx(broker),
+        )
+        .await
+        .unwrap();
+    assert!(tool_out.is_error);
+    let rendered = serde_json::to_string(&tool_out).unwrap();
+    assert!(
+        !rendered.contains(&real_tag),
+        "tool preview response leaked real tag `{real_tag}`: {rendered}"
+    );
+    assert!(
+        !rendered.contains("secret_alpha"),
+        "tool preview response leaked unseen content: {rendered}"
+    );
+    assert!(tool_store.by_hash("secret.txt", &real_tag).is_none());
+}
+
+#[test]
+fn replace_sloppy_and_patch_modes_reject_exponential_memory_amplification() {
+    // 1. Replace mode: 30x doubling (`a` -> `aa` with `replace_all: true`) would allocate 1 GiB
+    //    if unchecked; must fail closed with `Rejection::InvalidInput` at MAX_EDIT_FILE_BYTES.
+    let doubling_edits: Vec<ReplaceEdit> = (0..30)
+        .map(|_| ReplaceEdit {
+            old_string: "a".to_owned(),
+            new_string: "aa".to_owned(),
+            replace_all: true,
+        })
+        .collect();
+    let rep_err = apply_replace_edits("bomb.txt", "a", &doubling_edits, false, 1.0).unwrap_err();
+    assert_eq!(rep_err.kind, Rejection::InvalidInput);
+
+    // 2. Sloppy mode: `@@:repn` repeating a 200 KiB replacement across 100 matching lines
+    //    (~20 MiB > 16 MiB) must fail closed before assembling the oversized buffer.
+    let source: String = (0..100).map(|_| "MARKER\n").collect();
+    let big_block = "x".repeat(200 * 1024);
+    let sloppy_script = format!("@@:open bomb.txt\n@@:find\nMARKER\n@@:repn\n{big_block}\n");
+    let sections = parse_sloppy_sections(&sloppy_script, None).unwrap();
+    let sloppy_err =
+        apply_sloppy_operations("bomb.txt", &source, &sections[0].operations).unwrap_err();
+    assert_eq!(sloppy_err.kind, Rejection::InvalidInput);
+
+    // 3. Patch mode: unified diff adding > 16 MiB fails closed with `Rejection::InvalidInput`.
+    let big_line = "y".repeat(64 * 1024);
+    let mut huge_patch = String::from("*** Begin Patch\n*** Update File: bomb.txt\n@@\n");
+    for _ in 0..270 {
+        huge_patch.push('+');
+        huge_patch.push_str(&big_line);
+        huge_patch.push('\n');
+    }
+    huge_patch.push_str("*** End Patch\n");
+    let parsed = parse_unified_or_apply_patch(&huge_patch).unwrap();
+    let patch_err =
+        apply_unified_hunks("bomb.txt", "seed\n", &parsed[0].hunks, false, 1.0).unwrap_err();
+    assert_eq!(patch_err.kind, Rejection::InvalidInput);
+}
+
+#[test]
+fn fuzzy_and_patch_matching_bound_dp_work_on_large_non_matching_inputs() {
+    let file_lines: Vec<String> = (0..500)
+        .map(|idx| {
+            format!(
+                "pub fn compute_metric_{idx:04}(input: usize) -> usize {{ input.saturating_add({idx}) }} // pad_{idx:04}"
+            )
+        })
+        .collect();
+    let haystack = format!("{}\n", file_lines.join("\n"));
+
+    let needle_lines: Vec<String> = (0..100)
+        .map(|idx| {
+            format!(
+                "pub fn unrelated_query_{idx:04}(value: usize) -> usize {{ value.wrapping_mul({idx}) }} // diff_{idx:04}"
+            )
+        })
+        .collect();
+    let needle = format!("{}\n", needle_lines.join("\n"));
+
+    let started = Instant::now();
+
+    // Even with `allow_fuzzy: false`, closest-window diagnostic hinting must stay bounded.
+    let exact_err = apply_replace_edits(
+        "large.rs",
+        &haystack,
+        &[ReplaceEdit {
+            old_string: needle.clone(),
+            new_string: "// replaced\n".to_owned(),
+            replace_all: false,
+        }],
+        false,
+        DEFAULT_FUZZY_THRESHOLD,
+    )
+    .unwrap_err();
+    assert_eq!(exact_err.kind, Rejection::NoMatch);
+
+    // With `allow_fuzzy: true`, Levenshtein DP cell budget must fail closed without stalling.
+    let fuzzy_err = apply_replace_edits(
+        "large.rs",
+        &haystack,
+        &[ReplaceEdit {
+            old_string: needle,
+            new_string: "// replaced\n".to_owned(),
+            replace_all: false,
+        }],
+        true,
+        0.70,
+    )
+    .unwrap_err();
+    assert_eq!(fuzzy_err.kind, Rejection::NoMatch);
+
+    // Patch mode Tier-4 fuzzy search on a large non-matching hunk must also stay bounded.
+    let mut patch_text = String::from("*** Begin Patch\n*** Update File: large.rs\n@@\n");
+    for line in &needle_lines {
+        patch_text.push('-');
+        patch_text.push_str(line);
+        patch_text.push('\n');
+    }
+    patch_text.push_str("+// replaced\n*** End Patch\n");
+    let parsed = parse_unified_or_apply_patch(&patch_text).unwrap();
+    let patch_err =
+        apply_unified_hunks("large.rs", &haystack, &parsed[0].hunks, true, 0.70).unwrap_err();
+    assert_eq!(patch_err.kind, Rejection::NoMatch);
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs() < 2,
+        "fuzzy/hint DP matching exceeded bounded latency: took {elapsed:?}"
+    );
+}

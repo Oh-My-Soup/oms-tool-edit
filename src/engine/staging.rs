@@ -186,7 +186,7 @@ pub(super) async fn stage_patch_with_options(
                 .iter()
                 .any(|vacated_path| is_strict_ancestor(vacated_path, &file.path))
         {
-            refuse_existing_new_file(&file.path, backend, store).await?;
+            refuse_existing_new_file(&file.path, backend, store, mutate_store).await?;
         }
         let file = file.render()?;
         if let Some(target) = &file.target {
@@ -259,7 +259,7 @@ impl FileEdits {
                 if defer_new_file_check {
                     (None, None, true)
                 } else {
-                    refuse_existing_new_file(&path, backend, store).await?;
+                    refuse_existing_new_file(&path, backend, store, mutate_store).await?;
                     (None, None, false)
                 }
             }
@@ -548,23 +548,33 @@ pub(super) async fn refuse_existing_new_file(
     path: &RelativeResourcePath,
     backend: &dyn FileBackend,
     store: &EditStore,
+    mutate_store: bool,
 ) -> Result<(), PatchExecError> {
     match load_utf8_file(path, backend).await {
         Ok(existing) => {
-            store.record_snapshot(
-                path.as_str(),
-                &existing.original.lf_text,
-                Some(BTreeSet::new()),
-            );
-            Err(EditError::rejected(
-                Rejection::AlreadyExists,
+            let already_tracked = store
+                .by_hash(path.as_str(), &existing.original.tag)
+                .is_some();
+            if mutate_store {
+                store.record_snapshot(
+                    path.as_str(),
+                    &existing.original.lf_text,
+                    Some(BTreeSet::new()),
+                );
+            }
+            let message = if mutate_store || already_tracked {
                 format!(
                     "File `{}` already exists ({}). Read it and edit using its 4-hex tag instead of `#NEW`.",
                     path.as_str(),
                     format_hashline_header(path.as_str(), &existing.original.tag)
-                ),
-            )
-            .into())
+                )
+            } else {
+                format!(
+                    "File `{}` already exists. Read it and edit using its 4-hex tag instead of `#NEW` (dry-run preview does not disclose tags for unread files).",
+                    path.as_str()
+                )
+            };
+            Err(EditError::rejected(Rejection::AlreadyExists, message).into())
         }
         Err(PatchExecError::Edit(err)) if err.kind == Rejection::FileNotFound => Ok(()),
         Err(other) => Err(other),
@@ -662,17 +672,24 @@ async fn handle_header_only(
 ) -> PatchExecError {
     match load_utf8_file(rel, backend).await {
         Ok(LoadedFile { original, .. }) => {
+            let already_tracked = store.by_hash(rel.as_str(), &original.tag).is_some();
             if mutate_store {
                 store.record_snapshot(rel.as_str(), &original.lf_text, Some(BTreeSet::new()));
             }
-            PatchExecError::Edit(EditError::rejected(
-                Rejection::HeaderOnly,
+            let message = if mutate_store || already_tracked {
                 format!(
                     "Section `{}` contains no edit operations. Current snapshot tag is {}.",
                     rel.as_str(),
                     format_hashline_header(rel.as_str(), &original.tag)
-                ),
-            ))
+                )
+            } else {
+                format!(
+                    "Section `{}` contains no edit operations. Read `{}` before editing (dry-run preview does not disclose tags for unread files).",
+                    rel.as_str(),
+                    rel.as_str()
+                )
+            };
+            PatchExecError::Edit(EditError::rejected(Rejection::HeaderOnly, message))
         }
         Err(err) => err,
     }

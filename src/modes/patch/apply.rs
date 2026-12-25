@@ -2,11 +2,13 @@
 
 use super::{UnifiedDiffHunk, UnifiedHunkLine};
 use crate::{
+    engine::MAX_EDIT_FILE_BYTES,
     error::{EditError, Rejection},
     modes::fuzzy::{
-        DOMINANT_FUZZY_DELTA, TRIM_END_FUZZY_CONFIDENCE, WHITESPACE_FUZZY_CONFIDENCE,
-        build_line_previews, format_ambiguity_error, leading_whitespace, normalize_line_fuzzy,
-        normalize_line_trim_end, similarity_at_least, validate_fuzzy_threshold,
+        DOMINANT_FUZZY_DELTA, MAX_FUZZY_DP_CELLS, TRIM_END_FUZZY_CONFIDENCE,
+        WHITESPACE_FUZZY_CONFIDENCE, build_line_previews, format_ambiguity_error,
+        leading_whitespace, normalize_line_fuzzy, normalize_line_trim_end,
+        similarity_at_least_budgeted, validate_fuzzy_threshold,
     },
     text::split_lines,
     types::{line_number, saturating_u32},
@@ -189,17 +191,40 @@ pub fn apply_unified_hunks(
     }
 
     let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len());
+    let mut out_bytes: usize = 0;
     let mut changed_spans: Vec<(u32, u32)> = Vec::new();
     let mut copied = 0usize;
     let mut trailing_nl = orig_trailing_nl;
     let mut trailing_nl_overridden = false;
 
+    let push_bounded = |out: &mut Vec<String>,
+                        bytes: &mut usize,
+                        line: String|
+     -> Result<(), EditError> {
+        let extra = line.len().saturating_add(usize::from(!out.is_empty()));
+        *bytes = bytes.saturating_add(extra);
+        if *bytes > MAX_EDIT_FILE_BYTES {
+            return Err(EditError::rejected(
+                Rejection::InvalidInput,
+                format!(
+                    "Patched output for `{path}` exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+                ),
+            ));
+        }
+        out.push(line);
+        Ok(())
+    };
+
     for item in planned {
         if let Some(unchanged) = orig_lines.get(copied..item.start_row) {
-            out_lines.extend(unchanged.iter().map(|line| (*line).to_owned()));
+            for &line in unchanged {
+                push_bounded(&mut out_lines, &mut out_bytes, line.to_owned())?;
+            }
         }
         let before = out_lines.len();
-        out_lines.extend(item.new_lines);
+        for line in item.new_lines {
+            push_bounded(&mut out_lines, &mut out_bytes, line)?;
+        }
         let start_u32 = saturating_u32(before).saturating_add(1);
         let end_u32 = saturating_u32(out_lines.len()).max(start_u32);
         changed_spans.push((start_u32, end_u32));
@@ -213,7 +238,9 @@ pub fn apply_unified_hunks(
     }
 
     if let Some(tail) = orig_lines.get(copied..) {
-        out_lines.extend(tail.iter().map(|line| (*line).to_owned()));
+        for &line in tail {
+            push_bounded(&mut out_lines, &mut out_bytes, line.to_owned())?;
+        }
     }
 
     if orig_lines.is_empty() && !out_lines.is_empty() && !trailing_nl && !trailing_nl_overridden {
@@ -490,6 +517,7 @@ fn locate_hunk_sequence(
         ));
     }
     let mut scored: Vec<(usize, f64)> = Vec::new();
+    let mut dp_budget = MAX_FUZZY_DP_CELLS;
     for offset in 0..window_limit {
         let start = search_floor.saturating_add(offset);
         let Some(slice) = orig_lines.get(start..start.saturating_add(seq_len)) else {
@@ -508,7 +536,17 @@ fn locate_hunk_sequence(
                 .join("\n"),
             HunkDpNormalization::Raw => slice.join("\n"),
         };
-        if let Some(score) = similarity_at_least(&needle_joined, &candidate, threshold) {
+        let score_opt =
+            similarity_at_least_budgeted(&needle_joined, &candidate, threshold, &mut dp_budget);
+        if dp_budget == 0 {
+            return Err(EditError::rejected(
+                Rejection::NoMatch,
+                format!(
+                    "Hunk #{hunk_no} in `{path}` exceeded bounded fuzzy DP search budget; provide exact context or narrower hunk anchors."
+                ),
+            ));
+        }
+        if let Some(score) = score_opt {
             scored.push((start, score));
         }
     }

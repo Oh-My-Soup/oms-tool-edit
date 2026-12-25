@@ -10,6 +10,7 @@ use super::fuzzy::{
 };
 use crate::{
     auto_repair::{EditAutoRepair, RepairEditNote},
+    engine::MAX_EDIT_FILE_BYTES,
     error::{EditError, Rejection},
     text::canonical_text,
     types::saturating_u32,
@@ -104,6 +105,15 @@ pub(crate) fn apply_replace_edits_with_repair(
         ));
     }
     let threshold = validate_fuzzy_threshold(fuzzy_threshold)?;
+    if lf_text.len() > MAX_EDIT_FILE_BYTES {
+        return Err(EditError::rejected(
+            Rejection::InvalidInput,
+            format!(
+                "Replace input for `{path}` ({} bytes) exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes).",
+                lf_text.len()
+            ),
+        ));
+    }
 
     let mut working = lf_text.to_owned();
     let mut match_records = Vec::with_capacity(edits.len());
@@ -154,8 +164,13 @@ pub(crate) fn apply_replace_edits_with_repair(
                     let adjusted =
                         adjust_block_indentation(&old_lf, &matched.matched_text, &new_lf);
                     let span = span_for_replacement(matched.start_line, &adjusted);
-                    working =
-                        splice_bytes(&working, matched.start_byte, matched.end_byte, &adjusted)?;
+                    working = splice_bytes(
+                        path,
+                        &working,
+                        matched.start_byte,
+                        matched.end_byte,
+                        &adjusted,
+                    )?;
                     match_records.push(ReplaceMatchInfo {
                         start_line: matched.start_line,
                         match_count: 1,
@@ -170,7 +185,8 @@ pub(crate) fn apply_replace_edits_with_repair(
                 let first_line = exact
                     .first()
                     .map_or(1, |&offset| line_number_at_byte(&working, offset));
-                let (replaced, count) = replace_all_non_overlapping(&working, &old_lf, &new_lf);
+                let (replaced, count) =
+                    replace_all_non_overlapping(path, &working, &old_lf, &new_lf)?;
                 working = replaced;
                 let span = span_for_replacement(first_line, &new_lf);
                 match_records.push(ReplaceMatchInfo {
@@ -197,6 +213,7 @@ pub(crate) fn apply_replace_edits_with_repair(
                 {
                     let span = span_for_replacement(matched.start_line, &repaired.new_string);
                     working = splice_bytes(
+                        path,
                         &working,
                         matched.start_byte,
                         matched.end_byte,
@@ -247,7 +264,13 @@ pub(crate) fn apply_replace_edits_with_repair(
             new_lf
         };
         let span = span_for_replacement(matched.start_line, &replacement);
-        working = splice_bytes(&working, matched.start_byte, matched.end_byte, &replacement)?;
+        working = splice_bytes(
+            path,
+            &working,
+            matched.start_byte,
+            matched.end_byte,
+            &replacement,
+        )?;
         match_records.push(ReplaceMatchInfo {
             start_line: matched.start_line,
             match_count: 1,
@@ -469,6 +492,7 @@ fn parse_block_file_header(trimmed: &str) -> Option<&str> {
 }
 
 fn splice_bytes(
+    path: &str,
     source: &str,
     start_byte: usize,
     end_byte: usize,
@@ -484,34 +508,78 @@ fn splice_bytes(
             "internal error: invalid match end boundary",
         ));
     };
-    let mut out = String::with_capacity(
-        head.len()
-            .saturating_add(replacement.len())
-            .saturating_add(tail.len()),
-    );
+    let total_len = head
+        .len()
+        .checked_add(replacement.len())
+        .and_then(|n| n.checked_add(tail.len()))
+        .ok_or_else(|| {
+            EditError::rejected(
+                Rejection::InvalidInput,
+                format!(
+                    "Intermediate edited content for `{path}` exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+                ),
+            )
+        })?;
+    if total_len > MAX_EDIT_FILE_BYTES {
+        return Err(EditError::rejected(
+            Rejection::InvalidInput,
+            format!(
+                "Intermediate edited content for `{path}` ({total_len} bytes) exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+            ),
+        ));
+    }
+    let mut out = String::with_capacity(total_len);
     out.push_str(head);
     out.push_str(replacement);
     out.push_str(tail);
     Ok(out)
 }
 
-fn replace_all_non_overlapping(content: &str, needle: &str, replacement: &str) -> (String, usize) {
-    let mut out = String::with_capacity(content.len());
+fn replace_all_non_overlapping(
+    path: &str,
+    content: &str,
+    needle: &str,
+    replacement: &str,
+) -> Result<(String, usize), EditError> {
+    let mut out = String::with_capacity(content.len().min(MAX_EDIT_FILE_BYTES));
     let mut count = 0usize;
     let mut cursor = 0usize;
     while let Some(tail) = content.get(cursor..) {
         let Some(rel) = tail.find(needle) else {
+            if out
+                .len()
+                .checked_add(tail.len())
+                .is_none_or(|n| n > MAX_EDIT_FILE_BYTES)
+            {
+                return Err(EditError::rejected(
+                    Rejection::InvalidInput,
+                    format!(
+                        "Intermediate edited content for `{path}` exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+                    ),
+                ));
+            }
             out.push_str(tail);
             break;
         };
-        if let Some(before) = tail.get(..rel) {
-            out.push_str(before);
+        let before = tail.get(..rel).unwrap_or("");
+        let next_len = out
+            .len()
+            .checked_add(before.len())
+            .and_then(|n| n.checked_add(replacement.len()));
+        if next_len.is_none_or(|n| n > MAX_EDIT_FILE_BYTES) {
+            return Err(EditError::rejected(
+                Rejection::InvalidInput,
+                format!(
+                    "Intermediate edited content for `{path}` exceeds maximum editable size ({MAX_EDIT_FILE_BYTES} bytes)."
+                ),
+            ));
         }
+        out.push_str(before);
         out.push_str(replacement);
         count = count.saturating_add(1);
         cursor = cursor.saturating_add(rel).saturating_add(needle.len());
     }
-    (out, count)
+    Ok((out, count))
 }
 
 fn span_for_replacement(start_line: u32, replacement: &str) -> (u32, u32) {

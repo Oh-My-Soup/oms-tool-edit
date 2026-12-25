@@ -31,6 +31,15 @@ const MAX_FUZZY_CHARS: usize = 16_384;
 /// Maximum sliding windows evaluated during fuzzy block search.
 const MAX_FUZZY_WINDOWS: usize = 20_000;
 
+/// Cumulative Levenshtein DP cell cap across all sliding windows in a single fuzzy match search.
+pub(crate) const MAX_FUZZY_DP_CELLS: usize = 1_500_000;
+
+/// Cumulative Levenshtein DP cell cap for diagnostic closest-window hints on non-matching searches.
+const MAX_HINT_DP_CELLS: usize = 300_000;
+
+/// Maximum needle character count eligible for fuzzy closest-window diagnostic hints.
+const MAX_HINT_CHARS: usize = 1_024;
+
 /// Maximum ambiguous candidate occurrences previewed in diagnostics.
 const MAX_RECORDED_OCCURRENCES: usize = 5;
 
@@ -138,6 +147,16 @@ pub(crate) fn normalize_line_trim_end(line: &str) -> String {
 /// exceeds `max_distance` or either input exceeds the safety bound.
 #[must_use]
 pub fn levenshtein_within(left: &[char], right: &[char], max_distance: usize) -> Option<usize> {
+    let mut unlimited = usize::MAX;
+    levenshtein_within_budget(left, right, max_distance, &mut unlimited)
+}
+
+fn levenshtein_within_budget(
+    left: &[char],
+    right: &[char],
+    max_distance: usize,
+    remaining_cells: &mut usize,
+) -> Option<usize> {
     if left == right {
         return Some(0);
     }
@@ -189,6 +208,12 @@ pub fn levenshtein_within(left: &[char], right: &[char], max_distance: usize) ->
         let &longer_ch = longer.get(row.saturating_sub(1))?;
         let low = row.saturating_sub(bound).max(1);
         let high = row.saturating_add(bound).min(cols);
+        let row_cells = high.saturating_sub(low).saturating_add(1);
+        if *remaining_cells < row_cells {
+            *remaining_cells = 0;
+            return None;
+        }
+        *remaining_cells = remaining_cells.saturating_sub(row_cells);
         if let Some(slot) = curr.first_mut() {
             *slot = row.min(sentinel);
         }
@@ -255,12 +280,19 @@ pub fn similarity_score(left: &str, right: &str) -> f64 {
     }
 }
 
-/// Similarity score returning `Some(score)` only when `score >= min_similarity` (uses banded DP).
-pub(crate) fn similarity_at_least(left: &str, right: &str, min_similarity: f64) -> Option<f64> {
+/// Similarity score returning `Some(score)` only when `score >= min_similarity` (uses banded DP),
+/// charging DP cells against `remaining_cells` and failing closed (`None`, budget set to `0`)
+/// when the cumulative budget is exhausted.
+pub(crate) fn similarity_at_least_budgeted(
+    left: &str,
+    right: &str,
+    min_similarity: f64,
+    remaining_cells: &mut usize,
+) -> Option<f64> {
     if left == right {
         return Some(1.0);
     }
-    if left.is_empty() || right.is_empty() {
+    if left.is_empty() || right.is_empty() || *remaining_cells == 0 {
         return None;
     }
     let left_chars: Vec<char> = left.chars().collect();
@@ -277,10 +309,10 @@ pub(crate) fn similarity_at_least(left: &str, right: &str, min_similarity: f64) 
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "1.0 - min_similarity is bounded in [0.0, 0.5] and max_len <= 16,384"
+        reason = "1.0 - min_similarity is bounded in [0.0, 0.55] and max_len <= 16,384"
     )]
     let max_dist = ((1.0 - min_similarity).max(0.0) * max_len_f64).floor() as usize;
-    let dist = levenshtein_within(&left_chars, &right_chars, max_dist)?;
+    let dist = levenshtein_within_budget(&left_chars, &right_chars, max_dist, remaining_cells)?;
     #[expect(
         clippy::cast_precision_loss,
         reason = "dist <= max_len <= 16,384, exact in f64"
@@ -554,9 +586,10 @@ pub(crate) fn find_unique_match(
         NormalizedBlockAttempt::Fallthrough(ctx) => ctx,
     };
 
-    // Pass 2c: bounded sliding-window Levenshtein similarity.
+    // Pass 2c: bounded sliding-window Levenshtein similarity with cumulative DP cell budget.
     let needle_joined = needle_for_dp.join("\n");
-    if needle_joined.trim().is_empty() || needle_joined.chars().count() > MAX_FUZZY_CHARS {
+    let needle_char_len = needle_joined.chars().count();
+    if needle_joined.trim().is_empty() || needle_char_len > MAX_FUZZY_CHARS {
         return Err(MatchFailure::NotFound {
             closest_line: None,
             closest_similarity: 0.0,
@@ -566,16 +599,41 @@ pub(crate) fn find_unique_match(
 
     let mut scored: Vec<(usize, f64)> = Vec::new();
     let mut best_below: Option<(usize, f64)> = None;
+    let mut match_budget = MAX_FUZZY_DP_CELLS;
+    let mut hint_budget = MAX_HINT_DP_CELLS;
     for start in 0..window_count {
         let Some(slice) = content_for_dp.get(start..start.saturating_add(win_len)) else {
             continue;
         };
         let candidate = slice.join("\n");
-        if let Some(score) = similarity_at_least(&needle_joined, &candidate, threshold) {
+        let score_opt =
+            similarity_at_least_budgeted(&needle_joined, &candidate, threshold, &mut match_budget);
+        if match_budget == 0 {
+            // Fail closed on incomplete scan so we never commit a match without checking the rest
+            // of the file for duplicates or a stronger candidate.
+            let (closest_line, closest_similarity, closest_preview) = match best_below {
+                Some((idx, score)) => {
+                    let line_no = line_number(idx);
+                    let preview = build_line_previews(content, &[line_no]).into_iter().next();
+                    (Some(line_no), score, preview)
+                }
+                None => (None, 0.0, None),
+            };
+            return Err(MatchFailure::NotFound {
+                closest_line,
+                closest_similarity,
+                closest_preview,
+            });
+        }
+        if let Some(score) = score_opt {
             scored.push((start, score));
-        } else if let Some(hint_score) = similarity_at_least(&needle_joined, &candidate, 0.45) {
-            if best_below.is_none_or(|(_, prev)| hint_score > prev) {
-                best_below = Some((start, hint_score));
+        } else if scored.is_empty() && needle_char_len <= MAX_HINT_CHARS && hint_budget > 0 {
+            if let Some(hint_score) =
+                similarity_at_least_budgeted(&needle_joined, &candidate, 0.45, &mut hint_budget)
+            {
+                if best_below.is_none_or(|(_, prev)| hint_score > prev) {
+                    best_below = Some((start, hint_score));
+                }
             }
         }
     }
@@ -703,7 +761,7 @@ fn find_closest_window_hint(content: &str, needle: &str) -> (Option<u32>, f64, O
     let needle_body = needle.strip_suffix('\n').unwrap_or(needle);
     let needle_lines: Vec<String> = needle_body.split('\n').map(normalize_line_fuzzy).collect();
     let needle_joined = needle_lines.join("\n");
-    if needle_joined.trim().is_empty() || needle_joined.chars().count() > MAX_FUZZY_CHARS {
+    if needle_joined.trim().is_empty() || needle_joined.chars().count() > MAX_HINT_CHARS {
         return (None, 0.0, None);
     }
     let ranges = line_byte_ranges(content);
@@ -722,12 +780,18 @@ fn find_closest_window_hint(content: &str, needle: &str) -> (Option<u32>, f64, O
         .min(MAX_FUZZY_WINDOWS);
 
     let mut best: Option<(usize, f64)> = None;
+    let mut hint_budget = MAX_HINT_DP_CELLS;
     for start in 0..window_count {
+        if hint_budget == 0 {
+            break;
+        }
         let Some(slice) = content_norm.get(start..start.saturating_add(win_len)) else {
             continue;
         };
         let candidate = slice.join("\n");
-        if let Some(score) = similarity_at_least(&needle_joined, &candidate, 0.45) {
+        if let Some(score) =
+            similarity_at_least_budgeted(&needle_joined, &candidate, 0.45, &mut hint_budget)
+        {
             if best.is_none_or(|(_, prev)| score > prev) {
                 best = Some((start, score));
             }
