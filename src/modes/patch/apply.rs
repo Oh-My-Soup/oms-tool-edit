@@ -30,6 +30,13 @@ enum NewHunkLine<'a> {
     Add(&'a str),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HunkDpNormalization {
+    Whitespace,
+    TrimEnd,
+    Raw,
+}
+
 #[derive(Debug)]
 struct PlannedHunk {
     start_row: usize,
@@ -391,12 +398,18 @@ fn locate_hunk_sequence(
         ));
     }
 
-    // Tier 2: trailing-whitespace & Unicode normalized match.
-    let old_trim: Vec<String> = old_seq
-        .iter()
-        .map(|line| normalize_line_trim_end(line))
-        .collect();
-    if threshold <= TRIM_END_FUZZY_CONFIDENCE {
+    // Tier 2 (trailing-whitespace & Unicode normalized) and Tier 3 (whitespace/indentation
+    // normalized) are gated by their respective confidence ceilings. Tier 4 Levenshtein DP
+    // matches the strictest normalization allowed at `threshold`:
+    // - threshold <= WHITESPACE_FUZZY_CONFIDENCE: full whitespace/Unicode normalization,
+    // - threshold <= TRIM_END_FUZZY_CONFIDENCE: trailing-whitespace/Unicode normalization,
+    // - threshold > TRIM_END_FUZZY_CONFIDENCE: raw un-normalized lines so trailing whitespace
+    //   or Unicode punctuation cannot score 1.0 and bypass the 0.99 gate.
+    let (dp_norm, needle_joined) = if threshold <= TRIM_END_FUZZY_CONFIDENCE {
+        let old_trim: Vec<String> = old_seq
+            .iter()
+            .map(|line| normalize_line_trim_end(line))
+            .collect();
         let trim_hits = collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
             slice
                 .iter()
@@ -424,43 +437,46 @@ fn locate_hunk_sequence(
                 true,
             ));
         }
-    }
 
-    // Tier 3: whitespace/indentation normalized match (preserves context lines, aligns added lines).
-    let use_whitespace_norm = threshold <= WHITESPACE_FUZZY_CONFIDENCE;
-    let needle_joined = if use_whitespace_norm {
-        let old_norm: Vec<String> = old_seq
-            .iter()
-            .map(|line| normalize_line_fuzzy(line))
-            .collect();
-        let norm_hits = collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
-            slice
+        if threshold <= WHITESPACE_FUZZY_CONFIDENCE {
+            let old_norm: Vec<String> = old_seq
                 .iter()
-                .zip(&old_norm)
-                .all(|(&actual, expected)| normalize_line_fuzzy(actual) == *expected)
-        });
-        if let Some(chosen) = pick_hunk_candidate(&norm_hits, hint_idx, hunk.end_of_file, max_start)
-        {
-            let actual_slice = orig_lines
-                .get(chosen..chosen.saturating_add(seq_len))
-                .unwrap_or(&[]);
-            let materialized = materialize_hunk_lines(old_seq, actual_slice, new_template, true);
-            return Ok((chosen, materialized));
+                .map(|line| normalize_line_fuzzy(line))
+                .collect();
+            let norm_hits =
+                collect_matches(orig_lines, seq_len, search_floor, max_start, |slice| {
+                    slice
+                        .iter()
+                        .zip(&old_norm)
+                        .all(|(&actual, expected)| normalize_line_fuzzy(actual) == *expected)
+                });
+            if let Some(chosen) =
+                pick_hunk_candidate(&norm_hits, hint_idx, hunk.end_of_file, max_start)
+            {
+                let actual_slice = orig_lines
+                    .get(chosen..chosen.saturating_add(seq_len))
+                    .unwrap_or(&[]);
+                let materialized =
+                    materialize_hunk_lines(old_seq, actual_slice, new_template, true);
+                return Ok((chosen, materialized));
+            }
+            if norm_hits.len() > 1 {
+                let lines: Vec<u32> = norm_hits.iter().map(|&idx| line_number(idx)).collect();
+                let previews = build_line_previews(lf_text, &lines);
+                return Err(format_ambiguity_error(
+                    path,
+                    norm_hits.len(),
+                    &lines,
+                    &previews,
+                    true,
+                ));
+            }
+            (HunkDpNormalization::Whitespace, old_norm.join("\n"))
+        } else {
+            (HunkDpNormalization::TrimEnd, old_trim.join("\n"))
         }
-        if norm_hits.len() > 1 {
-            let lines: Vec<u32> = norm_hits.iter().map(|&idx| line_number(idx)).collect();
-            let previews = build_line_previews(lf_text, &lines);
-            return Err(format_ambiguity_error(
-                path,
-                norm_hits.len(),
-                &lines,
-                &previews,
-                true,
-            ));
-        }
-        old_norm.join("\n")
     } else {
-        old_trim.join("\n")
+        (HunkDpNormalization::Raw, old_seq.join("\n"))
     };
 
     // Tier 4: bounded Levenshtein fuzzy sequence match (fail closed when window count exceeds limit).
@@ -479,18 +495,18 @@ fn locate_hunk_sequence(
         let Some(slice) = orig_lines.get(start..start.saturating_add(seq_len)) else {
             continue;
         };
-        let candidate = if use_whitespace_norm {
-            slice
+        let candidate = match dp_norm {
+            HunkDpNormalization::Whitespace => slice
                 .iter()
                 .map(|line| normalize_line_fuzzy(line))
                 .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            slice
+                .join("\n"),
+            HunkDpNormalization::TrimEnd => slice
                 .iter()
                 .map(|line| normalize_line_trim_end(line))
                 .collect::<Vec<_>>()
-                .join("\n")
+                .join("\n"),
+            HunkDpNormalization::Raw => slice.join("\n"),
         };
         if let Some(score) = similarity_at_least(&needle_joined, &candidate, threshold) {
             scored.push((start, score));
@@ -534,8 +550,12 @@ fn locate_hunk_sequence(
         let actual_slice = orig_lines
             .get(best_start..best_start.saturating_add(seq_len))
             .unwrap_or(&[]);
-        let materialized =
-            materialize_hunk_lines(old_seq, actual_slice, new_template, use_whitespace_norm);
+        let materialized = materialize_hunk_lines(
+            old_seq,
+            actual_slice,
+            new_template,
+            dp_norm == HunkDpNormalization::Whitespace,
+        );
         return Ok((best_start, materialized));
     }
 

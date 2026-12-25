@@ -380,67 +380,78 @@ fn try_normalized_line_block_passes(
         .map(|&(start, end)| content.get(start..end).unwrap_or(""))
         .collect();
 
-    // Pass 2a: trailing-whitespace + Unicode normalized line-block match.
-    let needle_trim_end: Vec<String> = needle_lines
-        .iter()
-        .map(|line| normalize_line_trim_end(line))
-        .collect();
-    let content_trim_end: Vec<String> = content_lines
-        .iter()
-        .map(|line| normalize_line_trim_end(line))
-        .collect();
-    if threshold <= TRIM_END_FUZZY_CONFIDENCE && !needle_body.trim().is_empty() {
-        let trim_end_hits: Vec<usize> = (0..window_count)
-            .filter(|&start| {
-                content_trim_end.get(start..start.saturating_add(win_len))
-                    == Some(needle_trim_end.as_slice())
-            })
-            .collect();
-        if let Some(result) = resolve_window_hits(
-            content,
-            &ranges,
-            &trim_end_hits,
-            win_len,
-            needle_has_trailing_nl,
-            TRIM_END_FUZZY_CONFIDENCE,
-        ) {
-            return NormalizedBlockAttempt::Resolved(result);
-        }
-    }
-
-    // Pass 2b: whitespace/indentation + Unicode normalized line-block match.
-    let (needle_for_dp, content_for_dp) = if threshold <= WHITESPACE_FUZZY_CONFIDENCE {
-        let needle_norm: Vec<String> = needle_lines
+    let (needle_for_dp, content_for_dp) = if threshold <= TRIM_END_FUZZY_CONFIDENCE {
+        // Pass 2a: trailing-whitespace + Unicode normalized line-block match.
+        let needle_trim_end: Vec<String> = needle_lines
             .iter()
-            .map(|line| normalize_line_fuzzy(line))
+            .map(|line| normalize_line_trim_end(line))
             .collect();
-        let content_norm: Vec<String> = content_lines
+        let content_trim_end: Vec<String> = content_lines
             .iter()
-            .map(|line| normalize_line_fuzzy(line))
+            .map(|line| normalize_line_trim_end(line))
             .collect();
         if !needle_body.trim().is_empty() {
-            let norm_hits: Vec<usize> = (0..window_count)
+            let trim_end_hits: Vec<usize> = (0..window_count)
                 .filter(|&start| {
-                    content_norm.get(start..start.saturating_add(win_len))
-                        == Some(needle_norm.as_slice())
+                    content_trim_end.get(start..start.saturating_add(win_len))
+                        == Some(needle_trim_end.as_slice())
                 })
                 .collect();
             if let Some(result) = resolve_window_hits(
                 content,
                 &ranges,
-                &norm_hits,
+                &trim_end_hits,
                 win_len,
                 needle_has_trailing_nl,
-                WHITESPACE_FUZZY_CONFIDENCE,
+                TRIM_END_FUZZY_CONFIDENCE,
             ) {
                 return NormalizedBlockAttempt::Resolved(result);
             }
         }
-        (needle_norm, content_norm)
+
+        // Pass 2b: whitespace/indentation + Unicode normalized line-block match.
+        if threshold <= WHITESPACE_FUZZY_CONFIDENCE {
+            let needle_norm: Vec<String> = needle_lines
+                .iter()
+                .map(|line| normalize_line_fuzzy(line))
+                .collect();
+            let content_norm: Vec<String> = content_lines
+                .iter()
+                .map(|line| normalize_line_fuzzy(line))
+                .collect();
+            if !needle_body.trim().is_empty() {
+                let norm_hits: Vec<usize> = (0..window_count)
+                    .filter(|&start| {
+                        content_norm.get(start..start.saturating_add(win_len))
+                            == Some(needle_norm.as_slice())
+                    })
+                    .collect();
+                if let Some(result) = resolve_window_hits(
+                    content,
+                    &ranges,
+                    &norm_hits,
+                    win_len,
+                    needle_has_trailing_nl,
+                    WHITESPACE_FUZZY_CONFIDENCE,
+                ) {
+                    return NormalizedBlockAttempt::Resolved(result);
+                }
+            }
+            (needle_norm, content_norm)
+        } else {
+            // Above WHITESPACE_FUZZY_CONFIDENCE (up to TRIM_END_FUZZY_CONFIDENCE), preserve
+            // indentation during Levenshtein scoring so indentation drift cannot bypass the
+            // caller's threshold via normalization.
+            (needle_trim_end, content_trim_end)
+        }
     } else {
-        // Above WHITESPACE_FUZZY_CONFIDENCE, preserve indentation during Levenshtein scoring so
-        // indentation drift cannot bypass the caller's threshold via normalization.
-        (needle_trim_end, content_trim_end)
+        // Above TRIM_END_FUZZY_CONFIDENCE, score raw un-normalized lines in Levenshtein DP so
+        // trailing-whitespace or Unicode-punctuation differences cannot score 1.0 and bypass the
+        // 0.99 gate.
+        (
+            needle_lines.iter().map(|&line| line.to_owned()).collect(),
+            content_lines.iter().map(|&line| line.to_owned()).collect(),
+        )
     };
 
     NormalizedBlockAttempt::Fallthrough(NormalizedBlockContext {

@@ -2,8 +2,8 @@
 //! `Hashline` engine.
 //!
 //! Every mode shares the same brokered transactional staging, TOCTOU verification, rollback,
-//! and [`crate::diff::EditDiffPreview`] machinery while preserving 100% backwards compatibility
-//! with Wave 1 Hashline scripts.
+//! and [`crate::diff::EditDiffPreview`] machinery while preserving full compatibility with
+//! direct Hashline scripts.
 
 pub(crate) mod fuzzy;
 mod magic;
@@ -36,7 +36,7 @@ use crate::diff::EditDiffPreviewOptions;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditMode {
-    /// Default Wave 1 hash-anchored line/block DSL (`[PATH#TAG]` + `PUT`/`CUT`/`REM`/`MV`).
+    /// Default hash-anchored line/block DSL (`[PATH#TAG]` + `PUT`/`CUT`/`REM`/`MV`).
     #[default]
     Hashline,
     /// Exact + bounded fuzzy unique substring replacement (`old_string` -> `new_string`).

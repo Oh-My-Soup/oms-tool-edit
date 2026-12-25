@@ -3,10 +3,10 @@
 //! Mediates 100% of filesystem reads, atomic writes, renames, and deletions strictly
 //! through `ctx.host_caps` (`HostCapProxy`) with live fencing epochs.
 //!
-//! Preserves 100% backwards compatibility with Wave 1 `{ "patch": "..." }` invocations while
-//! supporting Wave 2 alternate edit modes (`hashline`, `replace`, `patch`, `sloppy`, `magic`),
-//! structured [`crate::diff::EditDiffPreview`] dry-run/post-commit previews, deterministic
-//! `auto_repair`, and structured `.ipynb` `notebook_edit` operations.
+//! Supports direct `{ "patch": "..." }` Hashline invocations alongside alternate edit modes
+//! (`hashline`, `replace`, `patch`, `sloppy`, `magic`), structured
+//! [`crate::diff::EditDiffPreview`] dry-run/post-commit previews, deterministic `auto_repair`,
+//! and structured `.ipynb` `notebook_edit` operations.
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -40,7 +40,7 @@ const HASHLINE_TOOL_DESCRIPTION: &str = "\
 Apply surgical, brokered atomic edits to workspace files. Default mode (`hashline`) uses the Hashline DSL: \
 each file section starts with `[PATH#TAG]` (4-hex snapshot tag from `read_file`, or `[PATH#NEW]` to create exclusively) \
 with `PUT N.=M:`, `PUT N*:`, `PUT >N*:`, `PUT <N:`, `PUT >N:`, `PUT <1:`, `PUT >$:`, `CUT`, `REM`, `MV`. \
-Optional Wave 2 modes via `mode`: `replace` (exact/fuzzy unique `old_string`/`new_string` or `edits`), \
+Alternate modes via `mode`: `replace` (exact/fuzzy unique `old_string`/`new_string` or `edits`), \
 `patch` (unified diff / `*** Begin Patch` multi-file hunks), `sloppy` (`@@:open`/`@@:find`/`@@:rep`), \
 and `magic` (auto-detecting format). Also supports `auto_repair`, `preview_only`, and `.ipynb` `notebook_edit`.";
 
@@ -422,7 +422,7 @@ impl Tool for HashlineEditTool {
             Some(raw) => ResourceHandleId::new(raw)?,
             None => default_root_handle(),
         };
-        let is_plain_wave1_hashline = raw_input.mode.is_none()
+        let is_plain_hashline = raw_input.mode.is_none()
             && raw_input.patch.is_some()
             && raw_input.path.is_none()
             && raw_input.old_string.is_none()
@@ -499,7 +499,7 @@ impl Tool for HashlineEditTool {
             };
         }
 
-        let outcome_result = if is_plain_wave1_hashline {
+        let outcome_result = if is_plain_hashline {
             if let EditInput::Script { ref content, .. } = edit_input {
                 apply_patch_transactional(content, &backend, &self.store).await
             } else {

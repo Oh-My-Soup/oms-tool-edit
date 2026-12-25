@@ -133,7 +133,7 @@ impl EditAutoRepair {
     ///
     /// Guarantees:
     /// - Never guesses when prior snapshot provenance is missing or collided on a 16-bit tag.
-    /// - Enforces Wave 1 `seen_lines` provenance against the prior snapshot before rebasing.
+    /// - Enforces `seen_lines` provenance against the prior snapshot before rebasing.
     /// - Verifies full block spans (opener + body + boundary resolution) for `*` block ops.
     /// - Never silently picks when >1 match exists within `max_line_drift` (even after 1-line
     ///   surrounding context disambiguation).

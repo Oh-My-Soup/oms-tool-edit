@@ -27,9 +27,9 @@ use oms_tool_edit::{
     AutoRepairConfig, AutoRepairOutcome, BackendError, CellSelector, DEFAULT_FUZZY_THRESHOLD,
     EditAutoRepair, EditInput, EditMode, EditOptions, EditStore, FileBackend, HashlineEditTool,
     NOOP_HARD_LIMIT, NotebookCellEditOp, PatchExecError, Rejection, RepairChangeKind, ReplaceEdit,
-    ReplaceRequest, apply_edit_transactional, apply_patch_transactional, apply_sloppy_operations,
-    apply_unified_hunks, edit_notebook_cell_transactional, file_hash, parse_patch,
-    parse_sloppy_sections, parse_unified_or_apply_patch, preview_edit_transactional,
+    ReplaceRequest, apply_edit_transactional, apply_patch_transactional, apply_replace_edits,
+    apply_sloppy_operations, apply_unified_hunks, edit_notebook_cell_transactional, file_hash,
+    parse_patch, parse_sloppy_sections, parse_unified_or_apply_patch, preview_edit_transactional,
 };
 use serde_json::{Value, json};
 
@@ -1286,4 +1286,320 @@ async fn notebook_edit_reports_notebook_mode_in_live_preview_and_outcome_telemet
         .await
         .unwrap_err();
     assert!(matches!(invalid_mode_err, SdkError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn tool_descriptor_and_schema_describe_modes_cleanly_for_direct_and_alternate_edits() {
+    let tool = HashlineEditTool::new();
+    let descriptor = tool.descriptor();
+    assert_eq!(descriptor.tool_id, "edit");
+
+    let expected_description = "\
+Apply surgical, brokered atomic edits to workspace files. Default mode (`hashline`) uses the Hashline DSL: \
+each file section starts with `[PATH#TAG]` (4-hex snapshot tag from `read_file`, or `[PATH#NEW]` to create exclusively) \
+with `PUT N.=M:`, `PUT N*:`, `PUT >N*:`, `PUT <N:`, `PUT >N:`, `PUT <1:`, `PUT >$:`, `CUT`, `REM`, `MV`. \
+Alternate modes via `mode`: `replace` (exact/fuzzy unique `old_string`/`new_string` or `edits`), \
+`patch` (unified diff / `*** Begin Patch` multi-file hunks), `sloppy` (`@@:open`/`@@:find`/`@@:rep`), \
+and `magic` (auto-detecting format). Also supports `auto_repair`, `preview_only`, and `.ipynb` `notebook_edit`.";
+    assert_eq!(descriptor.description, expected_description);
+
+    assert_eq!(
+        descriptor.input_schema_json["properties"]["mode"]["enum"],
+        json!(["hashline", "replace", "patch", "sloppy", "magic"])
+    );
+    let props = descriptor.input_schema_json["properties"]
+        .as_object()
+        .expect("input_schema_json must expose object properties");
+    for (name, spec) in props {
+        let desc = spec["description"]
+            .as_str()
+            .unwrap_or_else(|| panic!("property `{name}` must include a description"));
+        assert!(
+            !desc.trim().is_empty(),
+            "property `{name}` description must be non-empty"
+        );
+    }
+
+    // Direct `{ "patch": "..." }` Hashline invocation continues to commit cleanly.
+    let ws = TempWorkspace::new("plain-hashline");
+    let initial = "alpha\nbeta\n";
+    fs::write(ws.dir.join("notes.txt"), initial).unwrap();
+    let (fence, broker) = make_broker(&ws.dir);
+    let tag = file_hash(initial);
+    let output = tool
+        .execute(
+            make_tool_invocation(
+                json!({
+                    "patch": format!("[notes.txt#{tag}]\nPUT 2.=2:\n+gamma\n")
+                }),
+                &fence,
+            ),
+            make_ctx(broker),
+        )
+        .await
+        .unwrap();
+    assert!(!output.is_error);
+    assert_eq!(output.details_json["mode"], "hashline");
+    assert_eq!(
+        fs::read_to_string(ws.dir.join("notes.txt")).unwrap(),
+        "alpha\ngamma\n"
+    );
+}
+
+#[tokio::test]
+async fn fuzzy_threshold_above_trim_end_scores_raw_lines_in_replace_and_patch() {
+    // 1. Short line with trailing whitespace: accepted at 0.99, rejected at 0.995 in Replace & Patch.
+    let trailing_source = "fn demo() {\n    let label = \"hello\";  \n}\n";
+    let trailing_edit = [ReplaceEdit {
+        old_string: "    let label = \"hello\";\n".to_owned(),
+        new_string: "    let label = \"world\";\n".to_owned(),
+        replace_all: false,
+    }];
+    let rep_trim_at_99 =
+        apply_replace_edits("trim.rs", trailing_source, &trailing_edit, true, 0.99).unwrap();
+    assert!(rep_trim_at_99.matches[0].fuzzy);
+    assert!((rep_trim_at_99.matches[0].confidence - 0.99).abs() < f64::EPSILON);
+
+    let rep_trim_at_995 =
+        apply_replace_edits("trim.rs", trailing_source, &trailing_edit, true, 0.995).unwrap_err();
+    assert_eq!(rep_trim_at_995.kind, Rejection::NoMatch);
+
+    let trailing_patch = "\
+*** Begin Patch
+*** Update File: trim.rs
+@@
+-    let label = \"hello\";
++    let label = \"world\";
+*** End Patch
+";
+    let parsed_trailing = parse_unified_or_apply_patch(trailing_patch).unwrap();
+    assert!(
+        apply_unified_hunks(
+            "trim.rs",
+            trailing_source,
+            &parsed_trailing[0].hunks,
+            true,
+            0.99
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        apply_unified_hunks(
+            "trim.rs",
+            trailing_source,
+            &parsed_trailing[0].hunks,
+            true,
+            0.995
+        )
+        .unwrap_err()
+        .kind,
+        Rejection::NoMatch
+    );
+
+    // 2. Short line with Unicode punctuation differences (curly quotes and en-dash):
+    // accepted at 0.99, rejected at 0.995 in Replace & Patch.
+    let quote_source = "fn demo() {\n    let label = \u{201C}hello\u{201D};\n}\n";
+    let quote_edit = [ReplaceEdit {
+        old_string: "    let label = \"hello\";".to_owned(),
+        new_string: "    let label = \"world\";".to_owned(),
+        replace_all: false,
+    }];
+    assert!(apply_replace_edits("quote.rs", quote_source, &quote_edit, true, 0.99).is_ok());
+    assert_eq!(
+        apply_replace_edits("quote.rs", quote_source, &quote_edit, true, 0.995)
+            .unwrap_err()
+            .kind,
+        Rejection::NoMatch
+    );
+    assert!(
+        apply_unified_hunks(
+            "quote.rs",
+            quote_source,
+            &parsed_trailing[0].hunks,
+            true,
+            0.99
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        apply_unified_hunks(
+            "quote.rs",
+            quote_source,
+            &parsed_trailing[0].hunks,
+            true,
+            0.995
+        )
+        .unwrap_err()
+        .kind,
+        Rejection::NoMatch
+    );
+
+    let dash_source = "let total = alpha \u{2013} beta;\n";
+    let dash_edit = [ReplaceEdit {
+        old_string: "let total = alpha - beta;".to_owned(),
+        new_string: "let total = alpha + beta;".to_owned(),
+        replace_all: false,
+    }];
+    assert!(apply_replace_edits("dash.rs", dash_source, &dash_edit, true, 0.99).is_ok());
+    assert_eq!(
+        apply_replace_edits("dash.rs", dash_source, &dash_edit, true, 0.995)
+            .unwrap_err()
+            .kind,
+        Rejection::NoMatch
+    );
+    let dash_patch = "\
+*** Begin Patch
+*** Update File: dash.rs
+@@
+-let total = alpha - beta;
++let total = alpha + beta;
+*** End Patch
+";
+    let parsed_dash = parse_unified_or_apply_patch(dash_patch).unwrap();
+    assert!(apply_unified_hunks("dash.rs", dash_source, &parsed_dash[0].hunks, true, 0.99).is_ok());
+    assert_eq!(
+        apply_unified_hunks("dash.rs", dash_source, &parsed_dash[0].hunks, true, 0.995)
+            .unwrap_err()
+            .kind,
+        Rejection::NoMatch
+    );
+
+    // 3. Transactional Replace with `auto_repair: true` at 0.995 also refuses trailing-whitespace
+    // and Unicode-punctuation drift without touching the file.
+    let repair_backend =
+        CountingBackend::new(&[("trim.rs", trailing_source), ("quote.rs", quote_source)]);
+    let repair_store = EditStore::new();
+    let mut repair_opts = EditOptions::with_mode(EditMode::Replace);
+    repair_opts.auto_repair = true;
+    for (file_path, edits) in [
+        ("trim.rs", trailing_edit.to_vec()),
+        ("quote.rs", quote_edit.to_vec()),
+    ] {
+        let err = apply_edit_transactional(
+            &EditInput::Replace(ReplaceRequest {
+                path: file_path.to_owned(),
+                edits,
+                allow_fuzzy: true,
+                fuzzy_threshold: 0.995,
+            }),
+            &repair_opts,
+            &repair_backend,
+            &repair_store,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            PatchExecError::Edit(edit_err) if edit_err.kind == Rejection::NoMatch
+        ));
+    }
+    assert_eq!(repair_backend.write_count(), 0);
+
+    // 4. In the (0.99, 1.0) band, raw Levenshtein DP still admits genuinely high-similarity long
+    // blocks (>= 250 chars with 1 differing char -> 249/250 = 0.996 >= 0.995, confidence < 1.0),
+    // while refusing 2 trailing spaces or 2 curly quotes on the same length (248/250 = 0.992 < 0.995).
+    let long_prefix = "const VERY_LONG_CONFIGURATION_IDENTIFIER_FOR_STRICT_THRESHOLD_CHECKING_SEGMENT_ONE: &str = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";";
+    assert!(long_prefix.len() >= 250);
+
+    let one_char_source = format!("{long_prefix} \nlet target = old_call();\n");
+    let one_char_old = format!("{long_prefix}\nlet target = old_call();\n");
+    let one_char_new = format!("{long_prefix}\nlet target = new_call();\n");
+    let rep_long_one = apply_replace_edits(
+        "long.rs",
+        &one_char_source,
+        &[ReplaceEdit {
+            old_string: one_char_old.clone(),
+            new_string: one_char_new,
+            replace_all: false,
+        }],
+        true,
+        0.995,
+    )
+    .unwrap();
+    assert!(rep_long_one.matches[0].fuzzy);
+    assert!(rep_long_one.matches[0].confidence >= 0.995);
+    assert!(rep_long_one.matches[0].confidence < 1.0);
+    assert!(rep_long_one.text.contains("let target = new_call();"));
+
+    let long_patch = format!(
+        "--- a/long.rs\n+++ b/long.rs\n@@ -1,2 +1,2 @@\n {long_prefix}\n-let target = old_call();\n+let target = new_call();\n"
+    );
+    let parsed_long_patch = parse_unified_or_apply_patch(&long_patch).unwrap();
+    let (patch_long_one, _) = apply_unified_hunks(
+        "long.rs",
+        &one_char_source,
+        &parsed_long_patch[0].hunks,
+        true,
+        0.995,
+    )
+    .unwrap();
+    // Context line retains its exact original trailing space verbatim.
+    assert_eq!(
+        patch_long_one,
+        format!("{long_prefix} \nlet target = new_call();\n")
+    );
+
+    // 2 differing trailing spaces on the same ~278-char block score ~278/280 = 0.9928 < 0.995 -> refused.
+    let two_space_source = format!("{long_prefix}  \nlet target = old_call();\n");
+    assert_eq!(
+        apply_replace_edits(
+            "long.rs",
+            &two_space_source,
+            &[ReplaceEdit {
+                old_string: one_char_old.clone(),
+                new_string: format!("{long_prefix}\nlet target = new_call();\n"),
+                replace_all: false,
+            }],
+            true,
+            0.995,
+        )
+        .unwrap_err()
+        .kind,
+        Rejection::NoMatch
+    );
+    assert_eq!(
+        apply_unified_hunks(
+            "long.rs",
+            &two_space_source,
+            &parsed_long_patch[0].hunks,
+            true,
+            0.995,
+        )
+        .unwrap_err()
+        .kind,
+        Rejection::NoMatch
+    );
+
+    // 2 differing Unicode curly quotes on the same ~278-char block also score ~0.9928 < 0.995 -> refused.
+    let two_quote_prefix = long_prefix.replacen('"', "\u{201C}", 1);
+    let two_quote_prefix = two_quote_prefix.replacen('"', "\u{201D}", 1);
+    let two_quote_source = format!("{two_quote_prefix}\nlet target = old_call();\n");
+    assert_eq!(
+        apply_replace_edits(
+            "long.rs",
+            &two_quote_source,
+            &[ReplaceEdit {
+                old_string: one_char_old,
+                new_string: format!("{long_prefix}\nlet target = new_call();\n"),
+                replace_all: false,
+            }],
+            true,
+            0.995,
+        )
+        .unwrap_err()
+        .kind,
+        Rejection::NoMatch
+    );
+    assert_eq!(
+        apply_unified_hunks(
+            "long.rs",
+            &two_quote_source,
+            &parsed_long_patch[0].hunks,
+            true,
+            0.995,
+        )
+        .unwrap_err()
+        .kind,
+        Rejection::NoMatch
+    );
 }
