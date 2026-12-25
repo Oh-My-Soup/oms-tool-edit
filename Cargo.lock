@@ -668,9 +668,11 @@ dependencies = [
 name = "oms-platform-user"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "tokio",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -700,8 +702,10 @@ dependencies = [
  "async-trait",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-redaction-kernel",
  "oms-sdk",
+ "regex",
  "reqwest",
  "serde",
  "thiserror",
