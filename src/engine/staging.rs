@@ -25,7 +25,7 @@ use crate::{
     store::{Clipboard, EditStore, NOOP_HARD_LIMIT},
     text::{
         LineEndingMap, canonical_text, normalize_to_lf_with_map, restore_lines_preserving_endings,
-        split_lines, strip_bom,
+        split_lines, strip_bom, strip_leading_dot_slashes,
     },
     types::{BlockResolution, Edit, FileOp, PasteTarget, saturating_u32},
 };
@@ -153,6 +153,13 @@ pub(super) async fn stage_patch_with_options(
         let Some(file) = files.get_mut(index) else {
             return Err(EditError::apply("internal error: missing staged file").into());
         };
+        if file.expected_tag != section.tag {
+            return Err(EditError::parse(format!(
+                "Line {}: conflicting tags for repeated section `{}`.",
+                section.header_line, section.path
+            ))
+            .into());
+        }
         file.add_section(ops, &mut clipboard, &mut budget, store, mutate_store)?;
     }
     clipboard.check_limits()?;
@@ -219,6 +226,7 @@ pub(super) async fn stage_patch_with_options(
 /// The edits of all sections of one file. Every line number is that of the file as it was read.
 struct FileEdits {
     path: RelativeResourcePath,
+    expected_tag: SectionTag,
     /// `None` for a new file.
     loaded: Option<LoadedFile>,
     deferred_new_file_check: bool,
@@ -293,6 +301,7 @@ impl FileEdits {
         };
         Ok(Self {
             path,
+            expected_tag: section.tag.clone(),
             loaded,
             deferred_new_file_check,
             prior_seen,
@@ -575,7 +584,8 @@ pub(super) async fn refuse_existing_destination(
 }
 
 pub(super) fn parse_file_path(raw: &str) -> Result<RelativeResourcePath, EditError> {
-    let rel = RelativeResourcePath::parse(raw).map_err(|err| {
+    let trimmed = strip_leading_dot_slashes(raw);
+    let rel = RelativeResourcePath::parse(trimmed).map_err(|err| {
         EditError::rejected(
             Rejection::InvalidInput,
             format!("Invalid relative file path `{raw}`: {err}"),

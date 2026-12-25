@@ -9,6 +9,7 @@ use super::fuzzy::{
     line_number_at_byte, validate_fuzzy_threshold,
 };
 use crate::{
+    auto_repair::{EditAutoRepair, RepairEditNote},
     error::{EditError, Rejection},
     text::canonical_text,
     types::saturating_u32,
@@ -73,6 +74,20 @@ pub fn apply_replace_edits(
     allow_fuzzy: bool,
     fuzzy_threshold: f64,
 ) -> Result<ReplaceResult, EditError> {
+    apply_replace_edits_with_repair(path, lf_text, edits, allow_fuzzy, fuzzy_threshold, None)
+        .map(|(result, _)| result)
+}
+
+/// Apply a sequence of replacements against an evolving working buffer, optionally running
+/// deterministic whitespace auto-repair per step when `allow_fuzzy && threshold < 1.0`.
+pub(crate) fn apply_replace_edits_with_repair(
+    path: &str,
+    lf_text: &str,
+    edits: &[ReplaceEdit],
+    allow_fuzzy: bool,
+    fuzzy_threshold: f64,
+    repairer: Option<&EditAutoRepair>,
+) -> Result<(ReplaceResult, Vec<RepairEditNote>), EditError> {
     if edits.is_empty() {
         return Err(EditError::rejected(
             Rejection::InvalidInput,
@@ -93,6 +108,7 @@ pub fn apply_replace_edits(
     let mut working = lf_text.to_owned();
     let mut match_records = Vec::with_capacity(edits.len());
     let mut changed_spans = Vec::with_capacity(edits.len());
+    let mut repair_notes = Vec::new();
 
     for (idx, edit) in edits.iter().enumerate() {
         let old_lf = canonical_text(&edit.old_string);
@@ -168,6 +184,37 @@ pub fn apply_replace_edits(
             continue;
         }
 
+        if allow_fuzzy && threshold < 1.0 {
+            if let Some(repairer_engine) = repairer {
+                if let Ok(Some((repaired, matched))) = repairer_engine
+                    .repair_replace_snippet_with_match(
+                        path,
+                        &working,
+                        &edit.old_string,
+                        &edit.new_string,
+                        threshold,
+                    )
+                {
+                    let span = span_for_replacement(matched.start_line, &repaired.new_string);
+                    working = splice_bytes(
+                        &working,
+                        matched.start_byte,
+                        matched.end_byte,
+                        &repaired.new_string,
+                    )?;
+                    repair_notes.extend(repaired.notes);
+                    match_records.push(ReplaceMatchInfo {
+                        start_line: matched.start_line,
+                        match_count: 1,
+                        fuzzy: true,
+                        confidence: matched.confidence,
+                    });
+                    changed_spans.push(span);
+                    continue;
+                }
+            }
+        }
+
         let matched =
             find_unique_match(&working, &old_lf, allow_fuzzy, threshold).map_err(|failure| {
                 match failure {
@@ -219,11 +266,14 @@ pub fn apply_replace_edits(
         ));
     }
 
-    Ok(ReplaceResult {
-        text: working,
-        matches: match_records,
-        changed_spans,
-    })
+    Ok((
+        ReplaceResult {
+            text: working,
+            matches: match_records,
+            changed_spans,
+        },
+        repair_notes,
+    ))
 }
 
 /// Parse a script-encoded `Replace` payload: either a JSON [`ReplaceRequest`] (or single-edit

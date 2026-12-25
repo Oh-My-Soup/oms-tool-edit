@@ -335,6 +335,151 @@ pub(crate) fn find_all_exact_bytes(content: &str, needle: &str) -> Vec<usize> {
     positions
 }
 
+struct NormalizedBlockContext {
+    ranges: Vec<(usize, usize)>,
+    win_len: usize,
+    window_count: usize,
+    needle_has_trailing_nl: bool,
+    needle_for_dp: Vec<String>,
+    content_for_dp: Vec<String>,
+}
+
+enum NormalizedBlockAttempt {
+    Resolved(Result<TextMatch, MatchFailure>),
+    Fallthrough(NormalizedBlockContext),
+}
+
+fn try_normalized_line_block_passes(
+    content: &str,
+    needle: &str,
+    threshold: f64,
+) -> NormalizedBlockAttempt {
+    let needle_has_trailing_nl = needle.ends_with('\n');
+    let needle_body = needle.strip_suffix('\n').unwrap_or(needle);
+    let needle_lines: Vec<&str> = needle_body.split('\n').collect();
+    let ranges = line_byte_ranges(content);
+    let win_len = needle_lines.len();
+    if win_len == 0 || ranges.len() < win_len {
+        return NormalizedBlockAttempt::Resolved(Err(MatchFailure::NotFound {
+            closest_line: None,
+            closest_similarity: 0.0,
+            closest_preview: None,
+        }));
+    }
+
+    let window_count = ranges.len().saturating_sub(win_len).saturating_add(1);
+    if window_count > MAX_FUZZY_WINDOWS {
+        return NormalizedBlockAttempt::Resolved(Err(MatchFailure::WindowLimitExceeded {
+            windows: window_count,
+            max_windows: MAX_FUZZY_WINDOWS,
+        }));
+    }
+
+    let content_lines: Vec<&str> = ranges
+        .iter()
+        .map(|&(start, end)| content.get(start..end).unwrap_or(""))
+        .collect();
+
+    // Pass 2a: trailing-whitespace + Unicode normalized line-block match.
+    let needle_trim_end: Vec<String> = needle_lines
+        .iter()
+        .map(|line| normalize_line_trim_end(line))
+        .collect();
+    let content_trim_end: Vec<String> = content_lines
+        .iter()
+        .map(|line| normalize_line_trim_end(line))
+        .collect();
+    if threshold <= TRIM_END_FUZZY_CONFIDENCE && !needle_body.trim().is_empty() {
+        let trim_end_hits: Vec<usize> = (0..window_count)
+            .filter(|&start| {
+                content_trim_end.get(start..start.saturating_add(win_len))
+                    == Some(needle_trim_end.as_slice())
+            })
+            .collect();
+        if let Some(result) = resolve_window_hits(
+            content,
+            &ranges,
+            &trim_end_hits,
+            win_len,
+            needle_has_trailing_nl,
+            TRIM_END_FUZZY_CONFIDENCE,
+        ) {
+            return NormalizedBlockAttempt::Resolved(result);
+        }
+    }
+
+    // Pass 2b: whitespace/indentation + Unicode normalized line-block match.
+    let (needle_for_dp, content_for_dp) = if threshold <= WHITESPACE_FUZZY_CONFIDENCE {
+        let needle_norm: Vec<String> = needle_lines
+            .iter()
+            .map(|line| normalize_line_fuzzy(line))
+            .collect();
+        let content_norm: Vec<String> = content_lines
+            .iter()
+            .map(|line| normalize_line_fuzzy(line))
+            .collect();
+        if !needle_body.trim().is_empty() {
+            let norm_hits: Vec<usize> = (0..window_count)
+                .filter(|&start| {
+                    content_norm.get(start..start.saturating_add(win_len))
+                        == Some(needle_norm.as_slice())
+                })
+                .collect();
+            if let Some(result) = resolve_window_hits(
+                content,
+                &ranges,
+                &norm_hits,
+                win_len,
+                needle_has_trailing_nl,
+                WHITESPACE_FUZZY_CONFIDENCE,
+            ) {
+                return NormalizedBlockAttempt::Resolved(result);
+            }
+        }
+        (needle_norm, content_norm)
+    } else {
+        // Above WHITESPACE_FUZZY_CONFIDENCE, preserve indentation during Levenshtein scoring so
+        // indentation drift cannot bypass the caller's threshold via normalization.
+        (needle_trim_end, content_trim_end)
+    };
+
+    NormalizedBlockAttempt::Fallthrough(NormalizedBlockContext {
+        ranges,
+        win_len,
+        window_count,
+        needle_has_trailing_nl,
+        needle_for_dp,
+        content_for_dp,
+    })
+}
+
+/// Locate a single unique whitespace/Unicode-normalized line-block match for `needle` in
+/// LF-normalized `content` **without** ever falling through to Levenshtein edit-distance matching.
+///
+/// Only accepts Pass 2a (trailing whitespace + Unicode at `TRIM_END_FUZZY_CONFIDENCE`) and
+/// Pass 2b (whitespace/indentation + Unicode at `WHITESPACE_FUZZY_CONFIDENCE`) gated by `threshold`.
+pub(crate) fn find_unique_normalized_match(
+    content: &str,
+    needle: &str,
+    threshold: f64,
+) -> Result<TextMatch, MatchFailure> {
+    if threshold > TRIM_END_FUZZY_CONFIDENCE {
+        return Err(MatchFailure::NotFound {
+            closest_line: None,
+            closest_similarity: 0.0,
+            closest_preview: None,
+        });
+    }
+    match try_normalized_line_block_passes(content, needle, threshold) {
+        NormalizedBlockAttempt::Resolved(result) => result,
+        NormalizedBlockAttempt::Fallthrough(_) => Err(MatchFailure::NotFound {
+            closest_line: None,
+            closest_similarity: 0.0,
+            closest_preview: None,
+        }),
+    }
+}
+
 /// Locate a single unique match for `needle` in LF-normalized `content`.
 ///
 /// Pass 1: exact substring match (refuses ambiguity if > 1 occurrence).
@@ -386,91 +531,16 @@ pub(crate) fn find_unique_match(
         });
     }
 
-    let needle_has_trailing_nl = needle.ends_with('\n');
-    let needle_body = needle.strip_suffix('\n').unwrap_or(needle);
-    let needle_lines: Vec<&str> = needle_body.split('\n').collect();
-    let ranges = line_byte_ranges(content);
-    let win_len = needle_lines.len();
-    if win_len == 0 || ranges.len() < win_len {
-        return Err(MatchFailure::NotFound {
-            closest_line: None,
-            closest_similarity: 0.0,
-            closest_preview: None,
-        });
-    }
-
-    let window_count = ranges.len().saturating_sub(win_len).saturating_add(1);
-    if window_count > MAX_FUZZY_WINDOWS {
-        return Err(MatchFailure::WindowLimitExceeded {
-            windows: window_count,
-            max_windows: MAX_FUZZY_WINDOWS,
-        });
-    }
-
-    let content_lines: Vec<&str> = ranges
-        .iter()
-        .map(|&(start, end)| content.get(start..end).unwrap_or(""))
-        .collect();
-
-    // Pass 2a: trailing-whitespace + Unicode normalized line-block match.
-    let needle_trim_end: Vec<String> = needle_lines
-        .iter()
-        .map(|line| normalize_line_trim_end(line))
-        .collect();
-    let content_trim_end: Vec<String> = content_lines
-        .iter()
-        .map(|line| normalize_line_trim_end(line))
-        .collect();
-    if threshold <= TRIM_END_FUZZY_CONFIDENCE {
-        let trim_end_hits: Vec<usize> = (0..window_count)
-            .filter(|&start| {
-                content_trim_end.get(start..start.saturating_add(win_len))
-                    == Some(needle_trim_end.as_slice())
-            })
-            .collect();
-        if let Some(result) = resolve_window_hits(
-            content,
-            &ranges,
-            &trim_end_hits,
-            win_len,
-            needle_has_trailing_nl,
-            TRIM_END_FUZZY_CONFIDENCE,
-        ) {
-            return result;
-        }
-    }
-
-    // Pass 2b: whitespace/indentation + Unicode normalized line-block match.
-    let (needle_for_dp, content_for_dp) = if threshold <= WHITESPACE_FUZZY_CONFIDENCE {
-        let needle_norm: Vec<String> = needle_lines
-            .iter()
-            .map(|line| normalize_line_fuzzy(line))
-            .collect();
-        let content_norm: Vec<String> = content_lines
-            .iter()
-            .map(|line| normalize_line_fuzzy(line))
-            .collect();
-        let norm_hits: Vec<usize> = (0..window_count)
-            .filter(|&start| {
-                content_norm.get(start..start.saturating_add(win_len))
-                    == Some(needle_norm.as_slice())
-            })
-            .collect();
-        if let Some(result) = resolve_window_hits(
-            content,
-            &ranges,
-            &norm_hits,
-            win_len,
-            needle_has_trailing_nl,
-            WHITESPACE_FUZZY_CONFIDENCE,
-        ) {
-            return result;
-        }
-        (needle_norm, content_norm)
-    } else {
-        // Above WHITESPACE_FUZZY_CONFIDENCE, preserve indentation during Levenshtein scoring so
-        // indentation drift cannot bypass the caller's threshold via normalization.
-        (needle_trim_end, content_trim_end)
+    let NormalizedBlockContext {
+        ranges,
+        win_len,
+        window_count,
+        needle_has_trailing_nl,
+        needle_for_dp,
+        content_for_dp,
+    } = match try_normalized_line_block_passes(content, needle, threshold) {
+        NormalizedBlockAttempt::Resolved(result) => return result,
+        NormalizedBlockAttempt::Fallthrough(ctx) => ctx,
     };
 
     // Pass 2c: bounded sliding-window Levenshtein similarity.

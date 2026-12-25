@@ -11,6 +11,7 @@ use crate::{
     error::{EditError, Rejection},
     hash::{NEW_FILE_TAG, is_snapshot_tag},
     parser::{ParsedSectionOps, parse_section_tokens},
+    text::strip_leading_dot_slashes,
     tokenizer::{BlockTarget, Token, tokenize_all},
 };
 
@@ -29,6 +30,7 @@ pub struct PatchSection {
     pub(crate) path: String,
     pub(crate) tag: SectionTag,
     pub(crate) header_line: u32,
+    pub(crate) extra_header_lines: Vec<u32>,
     pub(crate) tokens: Vec<Token>,
 }
 
@@ -159,6 +161,7 @@ pub fn parse_patch(raw_patch: &str) -> Result<Patch, EditError> {
                     path,
                     tag,
                     header_line: line_num,
+                    extra_header_lines: Vec::new(),
                     tokens: Vec::new(),
                 });
             }
@@ -207,7 +210,8 @@ pub fn parse_patch(raw_patch: &str) -> Result<Patch, EditError> {
     let mut coalesced: Vec<PatchSection> = Vec::with_capacity(raw_sections.len());
 
     for sec in raw_sections {
-        if let Some(prev_tag) = tag_by_path.get(&sec.path) {
+        let canonical_key = strip_leading_dot_slashes(&sec.path);
+        if let Some(prev_tag) = tag_by_path.get(canonical_key) {
             if prev_tag != &sec.tag {
                 return Err(EditError::parse(format!(
                     "Line {}: conflicting tags for repeated section `{}`.",
@@ -215,11 +219,12 @@ pub fn parse_patch(raw_patch: &str) -> Result<Patch, EditError> {
                 )));
             }
         } else {
-            tag_by_path.insert(sec.path.clone(), sec.tag.clone());
+            tag_by_path.insert(canonical_key.to_owned(), sec.tag.clone());
         }
 
         if let Some(last) = coalesced.last_mut() {
-            if last.path == sec.path {
+            if strip_leading_dot_slashes(&last.path) == canonical_key {
+                last.extra_header_lines.push(sec.header_line);
                 last.tokens.push(Token::Blank {
                     line_num: sec.header_line,
                 });

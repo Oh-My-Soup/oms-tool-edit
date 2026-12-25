@@ -157,9 +157,11 @@ pub(super) fn publish_files_with_meta(
                 &target.changed_spans,
                 &mut line_budget,
             );
-            let seen = target
-                .seen
-                .map(|seen| -> BTreeSet<u32> { seen.into_iter().chain(shown).collect() });
+            let seen = match target.seen {
+                Some(prior) => Some(prior.into_iter().chain(shown).collect::<BTreeSet<u32>>()),
+                None if resolved_mode != EditMode::Hashline => Some(shown),
+                None => None,
+            };
             store.record_snapshot(&path, &target.lf_text, seen);
             store.clear_noop(&path);
             FileOutcome {

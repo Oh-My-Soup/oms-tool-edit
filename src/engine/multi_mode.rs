@@ -13,6 +13,7 @@ use super::{
     FileBackend, MAX_EDIT_FILE_BYTES, PatchExecError, PatchOutcome,
     commit::commit_files,
     move_order::{is_in_the_way, is_strict_ancestor},
+    provenance::carry_seen_lines,
     report::{build_staged_previews, publish_files_with_meta},
     staging::{
         LoadedFile, StagedFile, StagedPatch, StagedTarget, load_utf8_file, parse_file_path,
@@ -23,13 +24,13 @@ use super::{
 use crate::{
     auto_repair::{AutoRepairConfig, AutoRepairOutcome, EditAutoRepair, RepairEditNote},
     budget::{ByteBudget, MAX_STAGED_BYTES},
-    diff::EditDiffPreview,
+    diff::{EditDiffPreview, compute_line_origins},
     error::{EditError, Rejection},
     hash::file_hash,
     input::{SectionTag, parse_patch},
     modes::{
-        DetectedEditFormat, EditMode, EditOptions, ReplaceEdit, ReplaceRequest, SloppySection,
-        UnifiedFilePatch, UnifiedPatchOp, apply_replace_edits, apply_sloppy_operations,
+        DetectedEditFormat, EditMode, EditOptions, ReplaceRequest, SloppySection, UnifiedFilePatch,
+        UnifiedPatchOp, apply_replace_edits_with_repair, apply_sloppy_operations,
         apply_unified_hunks, detect_edit_format, parse_replace_script, parse_sloppy_sections,
         parse_unified_or_apply_patch, unwrap_heredoc_body,
     },
@@ -129,7 +130,7 @@ pub async fn edit_notebook_cell_transactional(
         path: path.to_owned(),
         op: op.clone(),
     };
-    let options = EditOptions::default();
+    let options = EditOptions::with_mode(EditMode::Notebook);
     apply_edit_transactional(&input, &options, backend, store).await
 }
 
@@ -142,8 +143,8 @@ async fn stage_edit_input(
 ) -> Result<(StagedPatch, EditMode, Vec<RepairEditNote>), PatchExecError> {
     match input {
         EditInput::NotebookCell { path, op } => {
-            let staged = stage_notebook_edit(path, op, backend).await?;
-            Ok((staged, EditMode::Hashline, Vec::new()))
+            let staged = stage_notebook_edit(path, op, backend, store).await?;
+            Ok((staged, EditMode::Notebook, Vec::new()))
         }
         EditInput::Replace(request) => {
             let (staged, notes) = stage_replace_requests(
@@ -235,6 +236,11 @@ async fn stage_edit_input(
                     "internal error: magic mode did not resolve to a concrete mode",
                 )
                 .into()),
+                EditMode::Notebook => Err(EditError::rejected(
+                    Rejection::InvalidInput,
+                    "EditMode::Notebook requires structured `EditInput::NotebookCell` (`notebook_edit`), not a text script.",
+                )
+                .into()),
             }
         }
     }
@@ -255,10 +261,13 @@ async fn maybe_repair_hashline_script(
     let mut visited = BTreeSet::new();
 
     for section in &parsed.sections {
-        if !matches!(section.tag, SectionTag::Hash(_)) || !visited.insert(section.path.clone()) {
+        if !matches!(section.tag, SectionTag::Hash(_)) {
             continue;
         }
         let rel = parse_file_path(&section.path)?;
+        if !visited.insert(rel.as_str().to_owned()) {
+            continue;
+        }
         let loaded = match load_utf8_file(&rel, backend).await {
             Ok(file) => file,
             Err(PatchExecError::Security(sdk_err)) => {
@@ -327,51 +336,30 @@ async fn stage_replace_requests(
         let loaded = load_utf8_file(&rel, backend).await?;
         budget.spend(loaded.original.bytes.len())?;
 
-        let mut effective_edits: Vec<ReplaceEdit> = req.edits.clone();
-        if auto_repair {
-            let mut repaired_list = Vec::with_capacity(effective_edits.len());
-            for edit in effective_edits {
-                if !edit.replace_all {
-                    if let Ok(Some(repaired)) = repairer.repair_replace_snippet(
-                        rel.as_str(),
-                        &loaded.original.lf_text,
-                        &edit.old_string,
-                        &edit.new_string,
-                    ) {
-                        all_notes.extend(repaired.notes);
-                        repaired_list.push(ReplaceEdit {
-                            old_string: repaired.old_string,
-                            new_string: repaired.new_string,
-                            replace_all: false,
-                        });
-                        continue;
-                    }
-                }
-                repaired_list.push(edit);
-            }
-            effective_edits = repaired_list;
-        }
-
-        let applied = match apply_replace_edits(
+        let (applied, file_notes) = match apply_replace_edits_with_repair(
             rel.as_str(),
             &loaded.original.lf_text,
-            &effective_edits,
+            &req.edits,
             req.allow_fuzzy,
             req.fuzzy_threshold,
+            auto_repair.then_some(&repairer),
         ) {
             Ok(res) => res,
             Err(err) if err.kind == Rejection::NoChange && record_noop => {
-                let sig = format!("replace:{}:{:?}", rel.as_str(), effective_edits);
+                let sig = format!("replace:{}:{:?}", rel.as_str(), req.edits);
                 return Err(record_and_reject_noop(rel.as_str(), &sig, store).into());
             }
             Err(err) => return Err(err.into()),
         };
+        all_notes.extend(file_notes);
 
         let target = build_staged_target(
             rel.clone(),
+            Some(rel.as_str()),
             Some(&loaded),
             &applied.text,
             applied.changed_spans,
+            store,
         )?;
         staged_files.push(StagedFile {
             path: rel,
@@ -505,7 +493,8 @@ async fn stage_unified_patches(
                 } else {
                     Vec::new()
                 };
-                let target = build_staged_target(src.clone(), None, content_lf, spans)?;
+                let target =
+                    build_staged_target(src.clone(), None, None, content_lf, spans, store)?;
                 budget.spend(target.bytes.len())?;
                 staged_files.push(StagedFile {
                     path: src,
@@ -533,6 +522,22 @@ async fn stage_unified_patches(
                     refuse_existing_destination(&src, &dest_path, backend).await?;
                 }
                 let (new_lf, changed_spans) = if entry.hunks.is_empty() {
+                    if !is_move {
+                        let err = if record_noop {
+                            let sig =
+                                format!("patch:self-move:{}:{:?}", src.as_str(), entry.move_to);
+                            record_and_reject_noop(src.as_str(), &sig, store)
+                        } else {
+                            EditError::rejected(
+                                Rejection::NoChange,
+                                format!(
+                                    "Patch for `{}` produced no change: destination resolves to the same path with no content hunks.",
+                                    src.as_str()
+                                ),
+                            )
+                        };
+                        return Err(err.into());
+                    }
                     (loaded.original.lf_text.clone(), Vec::new())
                 } else {
                     match apply_unified_hunks(
@@ -550,13 +555,33 @@ async fn stage_unified_patches(
                         Err(err) => return Err(err.into()),
                     }
                 };
-                let target = build_staged_target(dest_path, Some(&loaded), &new_lf, changed_spans)?;
-                staged_files.push(StagedFile {
+                let target = build_staged_target(
+                    dest_path,
+                    Some(src.as_str()),
+                    Some(&loaded),
+                    &new_lf,
+                    changed_spans,
+                    store,
+                )?;
+                let staged = StagedFile {
                     path: src,
                     original: Some(loaded.original),
                     target: Some(target),
                     block_resolutions: Vec::new(),
-                });
+                };
+                if !staged.is_move() && !staged.content_changes() {
+                    let err = if record_noop {
+                        let sig = format!("patch:noop:{}:{:?}", staged.path.as_str(), entry.hunks);
+                        record_and_reject_noop(staged.path.as_str(), &sig, store)
+                    } else {
+                        EditError::rejected(
+                            Rejection::NoChange,
+                            format!("Patch for `{}` produced no change.", staged.path.as_str()),
+                        )
+                    };
+                    return Err(err.into());
+                }
+                staged_files.push(staged);
             }
         }
     }
@@ -605,7 +630,14 @@ async fn stage_sloppy_sections(
             Err(err) => return Err(err.into()),
         };
 
-        let target = build_staged_target(rel.clone(), Some(&loaded), &new_lf, changed_spans)?;
+        let target = build_staged_target(
+            rel.clone(),
+            Some(rel.as_str()),
+            Some(&loaded),
+            &new_lf,
+            changed_spans,
+            store,
+        )?;
         staged_files.push(StagedFile {
             path: rel,
             original: Some(loaded.original),
@@ -624,6 +656,7 @@ async fn stage_notebook_edit(
     path: &str,
     op: &NotebookCellEditOp,
     backend: &dyn FileBackend,
+    store: &EditStore,
 ) -> Result<StagedPatch, PatchExecError> {
     let rel = parse_file_path(path)?;
     let loaded = load_utf8_file(&rel, backend).await?;
@@ -640,6 +673,12 @@ async fn stage_notebook_edit(
         .diff_preview
         .first_changed_line
         .map_or_default(|first| vec![(first, first.saturating_add(4).min(total_lines.max(first)))]);
+    let seen = Some(carry_or_empty_seen(
+        store,
+        rel.as_str(),
+        &loaded.original.lf_text,
+        &lf_text,
+    ));
 
     let target = StagedTarget {
         path: rel.clone(),
@@ -647,7 +686,7 @@ async fn stage_notebook_edit(
         tag: file_hash(&lf_text),
         lf_text,
         changed_spans,
-        seen: None,
+        seen,
     };
 
     Ok(StagedPatch {
@@ -661,15 +700,33 @@ async fn stage_notebook_edit(
     })
 }
 
+fn carry_or_empty_seen(
+    store: &EditStore,
+    source_path: &str,
+    old_lf: &str,
+    new_lf: &str,
+) -> BTreeSet<u32> {
+    let Some(prior_seen) = store.seen_lines_for(source_path, old_lf) else {
+        return BTreeSet::new();
+    };
+    let origins = compute_line_origins(old_lf, new_lf);
+    carry_seen_lines(&prior_seen, &origins)
+}
+
 fn build_staged_target(
     path: RelativeResourcePath,
+    source_path: Option<&str>,
     loaded: Option<&LoadedFile>,
     new_lf: &str,
     changed_spans: Vec<(u32, u32)>,
+    store: &EditStore,
 ) -> Result<StagedTarget, EditError> {
     let (lines, trailing_newline) = split_lines(new_lf);
     let owned_lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
-    let origins: Vec<Option<usize>> = vec![None; owned_lines.len()];
+    let origins: Vec<Option<usize>> = loaded.map_or_else(
+        || vec![None; owned_lines.len()],
+        |file| compute_line_origins(&file.original.lf_text, new_lf),
+    );
     let endings = loaded.map_or_else(LineEndingMap::default, |file| file.endings.clone());
     let had_bom = loaded.is_some_and(|file| file.had_bom);
     let serialized = restore_lines_preserving_endings(
@@ -691,10 +748,17 @@ fn build_staged_target(
     }
     let canonical = canonical_text(&serialized);
     let total_lines = saturating_u32(split_lines(&canonical).0.len());
-    let seen = if loaded.is_none() {
-        Some((1..=total_lines).collect())
-    } else {
-        None
+    let seen = match loaded {
+        None => Some((1..=total_lines).collect()),
+        Some(file) => {
+            let lookup_path = source_path.unwrap_or_else(|| path.as_str());
+            Some(carry_or_empty_seen(
+                store,
+                lookup_path,
+                &file.original.lf_text,
+                &canonical,
+            ))
+        }
     };
 
     Ok(StagedTarget {

@@ -298,6 +298,23 @@ impl EditStore {
             .cloned()
     }
 
+    /// Return recorded seen-line provenance for the exact stored version matching `lf_text`.
+    #[must_use]
+    pub(crate) fn seen_lines_for(&self, path: &str, lf_text: &str) -> Option<Arc<BTreeSet<u32>>> {
+        let hash = file_hash(lf_text);
+        let guard = self.lock();
+        guard
+            .paths
+            .get(path)?
+            .versions
+            .iter()
+            .rev()
+            .find(|ver| {
+                ver.hash == hash && is_same_version(&ver.text, lf_text) && *ver.text == *lf_text
+            })
+            .and_then(|ver| ver.seen_lines.clone())
+    }
+
     /// Whether `path` ever issued `tag` in this session (even if full text was evicted).
     #[must_use]
     pub(crate) fn issued_hash(&self, path: &str, tag: &str) -> bool {

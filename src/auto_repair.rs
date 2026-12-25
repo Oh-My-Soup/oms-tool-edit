@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use oms_contracts::RelativeResourcePath;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -16,11 +17,12 @@ use crate::{
     hash::{file_hash, format_hashline_header},
     input::{SectionTag, parse_patch},
     modes::fuzzy::{
-        MatchFailure, adjust_block_indentation, find_unique_match, format_window_limit_error,
+        MatchFailure, TextMatch, WHITESPACE_FUZZY_CONFIDENCE, adjust_block_indentation,
+        find_unique_match, find_unique_normalized_match, format_window_limit_error,
         normalize_line_fuzzy,
     },
     store::EditStore,
-    text::{canonical_text, push_fmt, split_lines},
+    text::{canonical_text, push_fmt, split_lines, strip_leading_dot_slashes},
     tokenizer::{BlockTarget, Token},
     types::{line_number, saturating_u32},
 };
@@ -169,10 +171,13 @@ impl EditAutoRepair {
             }
         };
 
+        let canonical_target = canonical_rel_path(path);
+        let target_path = canonical_target.as_str();
+
         let matching_sections: Vec<_> = parsed
             .sections
             .iter()
-            .filter(|sec| sec.path == path)
+            .filter(|sec| canonical_rel_path(&sec.path) == target_path)
             .collect();
         if matching_sections.is_empty() {
             return (AutoRepairOutcome::Unchanged, None);
@@ -182,7 +187,7 @@ impl EditAutoRepair {
                 AutoRepairOutcome::Refused {
                     kind: Rejection::AmbiguousMatch,
                     reason: format!(
-                        "Auto-repair refused for `{path}`: multiple interleaved sections target the same file."
+                        "Auto-repair refused for `{target_path}`: multiple interleaved sections target the same file."
                     ),
                     suggestions: Vec::new(),
                 },
@@ -200,18 +205,30 @@ impl EditAutoRepair {
             SectionTag::NewFile => return (AutoRepairOutcome::Unchanged, None),
             SectionTag::Hash(tag) => tag.as_str(),
         };
+        let has_other_version = |tag: &str, text: &str| {
+            store.has_other_version(target_path, tag, text)
+                || (target_path != path && store.has_other_version(path, tag, text))
+        };
+        let lookup_snapshot = |tag: &str| {
+            store.by_hash(target_path, tag).or_else(|| {
+                (target_path != path)
+                    .then(|| store.by_hash(path, tag))
+                    .flatten()
+            })
+        };
+
         let current_tag = file_hash(current_lf);
         if old_tag == current_tag {
-            if store.has_other_version(path, old_tag, current_lf) {
+            if has_other_version(old_tag, current_lf) {
                 return (
                     AutoRepairOutcome::Refused {
                         kind: Rejection::TagMismatch,
                         reason: format!(
-                            "Cannot auto-repair `{path}`: multiple versions of `{path}` shared 16-bit tag `#{old_tag}`."
+                            "Cannot auto-repair `{target_path}`: multiple versions of `{target_path}` shared 16-bit tag `#{old_tag}`."
                         ),
                         suggestions: vec![format!(
-                            "Re-read `{path}` before authoring edits against {}",
-                            format_hashline_header(path, &current_tag)
+                            "Re-read `{target_path}` before authoring edits against {}",
+                            format_hashline_header(target_path, &current_tag)
                         )],
                     },
                     None,
@@ -224,44 +241,44 @@ impl EditAutoRepair {
                 AutoRepairOutcome::Refused {
                     kind: Rejection::TagMismatch,
                     reason: format!(
-                        "Stale tag `#{old_tag}` for `{path}` (current `#{current_tag}`), and stale-tag rebasing is disabled."
+                        "Stale tag `#{old_tag}` for `{target_path}` (current `#{current_tag}`), and stale-tag rebasing is disabled."
                     ),
                     suggestions: vec![format!(
                         "Update section header to {}",
-                        format_hashline_header(path, &current_tag)
+                        format_hashline_header(target_path, &current_tag)
                     )],
                 },
                 None,
             );
         }
 
-        let Some(prev_snap) = store.by_hash(path, old_tag) else {
+        let Some(prev_snap) = lookup_snapshot(old_tag) else {
             return (
                 AutoRepairOutcome::Refused {
                     kind: Rejection::TagMismatch,
                     reason: format!(
-                        "Cannot auto-repair stale tag `#{old_tag}` for `{path}`: prior snapshot is not in session store."
+                        "Cannot auto-repair stale tag `#{old_tag}` for `{target_path}`: prior snapshot is not in session store."
                     ),
                     suggestions: vec![format!(
-                        "Re-read `{path}` and author edits against {}",
-                        format_hashline_header(path, &current_tag)
+                        "Re-read `{target_path}` and author edits against {}",
+                        format_hashline_header(target_path, &current_tag)
                     )],
                 },
                 None,
             );
         };
 
-        // Enforce the Wave 1 16-bit tag collision guard even when `old_tag != current_tag`.
-        if store.has_other_version(path, old_tag, &prev_snap.text) {
+        // Enforce the 16-bit tag collision guard even when `old_tag != current_tag`.
+        if has_other_version(old_tag, &prev_snap.text) {
             return (
                 AutoRepairOutcome::Refused {
                     kind: Rejection::TagMismatch,
                     reason: format!(
-                        "Cannot auto-repair stale tag `#{old_tag}` for `{path}`: multiple file versions shared tag `#{old_tag}`."
+                        "Cannot auto-repair stale tag `#{old_tag}` for `{target_path}`: multiple file versions shared tag `#{old_tag}`."
                     ),
                     suggestions: vec![format!(
-                        "Re-read `{path}` and author edits against {}",
-                        format_hashline_header(path, &current_tag)
+                        "Re-read `{target_path}` and author edits against {}",
+                        format_hashline_header(target_path, &current_tag)
                     )],
                 },
                 None,
@@ -271,7 +288,7 @@ impl EditAutoRepair {
         let prev_lines = split_lines(&prev_snap.text).0;
         let curr_lines = split_lines(current_lf).0;
 
-        // Enforce Wave 1 `seen_lines` provenance against the prior snapshot BEFORE rebasing so
+        // Enforce `seen_lines` provenance against the prior snapshot BEFORE rebasing so
         // rebasing to an unstored current tag can never bypass unseen-line protection.
         if let Some(ref prev_seen) = prev_snap.seen_lines {
             let ops = match section.parse_body() {
@@ -288,7 +305,7 @@ impl EditAutoRepair {
                 }
             };
             let (resolved_edits, resolutions) =
-                match resolve_block_edits(path, &prev_snap.text, ops.edits) {
+                match resolve_block_edits(target_path, &prev_snap.text, ops.edits) {
                     Ok(resolved) => resolved,
                     Err(err) => {
                         return (
@@ -312,13 +329,13 @@ impl EditAutoRepair {
                     AutoRepairOutcome::Refused {
                         kind: Rejection::UnseenLines,
                         reason: format!(
-                            "Auto-repair refused for `{path}`: targeted line(s) {:?} were not displayed in prior reads of `#{old_tag}`.",
+                            "Auto-repair refused for `{target_path}`: targeted line(s) {:?} were not displayed in prior reads of `#{old_tag}`.",
                             unseen.iter().take(12).collect::<Vec<_>>()
                         ),
                         suggestions: vec![format!(
-                            "Re-read `{path}` around line {} and author edits against {}",
+                            "Re-read `{target_path}` around line {} and author edits against {}",
                             unseen.first().copied().unwrap_or(1),
-                            format_hashline_header(path, &current_tag)
+                            format_hashline_header(target_path, &current_tag)
                         )],
                     },
                     None,
@@ -329,7 +346,7 @@ impl EditAutoRepair {
         let max_drift = self.config.max_line_drift as usize;
 
         let mut notes = vec![RepairEditNote {
-            path: path.to_owned(),
+            path: target_path.to_owned(),
             kind: RepairChangeKind::StaleTagUpdated {
                 old_tag: old_tag.to_owned(),
                 new_tag: current_tag.clone(),
@@ -357,7 +374,7 @@ impl EditAutoRepair {
                     AutoRepairOutcome::Refused {
                         kind: Rejection::InvalidInput,
                         reason: format!(
-                            "Auto-repair refused for `{path}`: section exceeds maximum of {MAX_REPAIR_ANCHORS} repairable operations."
+                            "Auto-repair refused for `{target_path}`: section exceeds maximum of {MAX_REPAIR_ANCHORS} repairable operations."
                         ),
                         suggestions: Vec::new(),
                     },
@@ -366,7 +383,7 @@ impl EditAutoRepair {
             }
 
             let rewritten = match self.rebase_op_target(
-                path,
+                target_path,
                 target,
                 *had_colon,
                 &prev_snap.text,
@@ -385,13 +402,19 @@ impl EditAutoRepair {
             }
         }
 
-        // Apply header and op-line rewrites to raw_patch lines deterministically.
+        // Apply header (including any coalesced consecutive duplicate headers) and op-line
+        // rewrites to raw_patch lines deterministically.
         let normalized_patch = canonical_text(raw_patch);
         let mut out_lines: Vec<String> = normalized_patch.split('\n').map(str::to_owned).collect();
 
-        let header_idx = section.header_line.saturating_sub(1) as usize;
-        if let Some(slot) = out_lines.get_mut(header_idx) {
-            *slot = format_hashline_header(path, &current_tag);
+        let new_header = format_hashline_header(target_path, &current_tag);
+        for header_line in
+            std::iter::once(section.header_line).chain(section.extra_header_lines.iter().copied())
+        {
+            let header_idx = header_line.saturating_sub(1) as usize;
+            if let Some(slot) = out_lines.get_mut(header_idx) {
+                slot.clone_from(&new_header);
+            }
         }
         for (line_no, new_text) in line_rewrites {
             let idx = line_no.saturating_sub(1) as usize;
@@ -422,7 +445,8 @@ impl EditAutoRepair {
     }
 
     /// Deterministically repair an exact-match miss in `Replace` mode when a single unambiguous
-    /// whitespace/indentation/Unicode-normalized match exists. Refuses ambiguous matches cleanly.
+    /// whitespace/indentation/Unicode-normalized match exists (never using Levenshtein edit
+    /// distance). Refuses ambiguous matches cleanly.
     pub fn repair_replace_snippet(
         &self,
         path: &str,
@@ -430,6 +454,26 @@ impl EditAutoRepair {
         old_string: &str,
         new_string: &str,
     ) -> Result<Option<RepairedReplacePair>, EditError> {
+        self.repair_replace_snippet_with_match(
+            path,
+            current_lf,
+            old_string,
+            new_string,
+            WHITESPACE_FUZZY_CONFIDENCE,
+        )
+        .map(|opt| opt.map(|(pair, _)| pair))
+    }
+
+    /// Deterministically repair an exact-match miss using only whitespace/Unicode-normalized
+    /// matching gated by `min_confidence`, returning both the repaired pair and exact byte span.
+    pub(crate) fn repair_replace_snippet_with_match(
+        &self,
+        path: &str,
+        current_lf: &str,
+        old_string: &str,
+        new_string: &str,
+        min_confidence: f64,
+    ) -> Result<Option<(RepairedReplacePair, TextMatch)>, EditError> {
         let old_lf = canonical_text(old_string);
         let new_lf = canonical_text(new_string);
         if old_lf.is_empty() {
@@ -464,9 +508,9 @@ impl EditAutoRepair {
             ));
         }
 
-        // Only accept strict whitespace/Unicode normalized unique matches (threshold 0.98+).
-        match find_unique_match(current_lf, &old_lf, true, 0.98) {
-            Ok(matched) if matched.confidence >= 0.98 => {
+        // Strictly accept only whitespace/Unicode-normalized unique matches — never Levenshtein.
+        match find_unique_normalized_match(current_lf, &old_lf, min_confidence) {
+            Ok(matched) => {
                 let adjusted_new =
                     adjust_block_indentation(&old_lf, &matched.matched_text, &new_lf);
                 let note = RepairEditNote {
@@ -479,14 +523,15 @@ impl EditAutoRepair {
                         matched.start_line
                     ),
                 };
-                Ok(Some(RepairedReplacePair {
-                    old_string: matched.matched_text,
+                let pair = RepairedReplacePair {
+                    old_string: matched.matched_text.clone(),
                     new_string: adjusted_new,
                     start_line: matched.start_line,
                     notes: vec![note],
-                }))
+                };
+                Ok(Some((pair, matched)))
             }
-            Ok(_) | Err(MatchFailure::NotFound { .. }) => Err(EditError::rejected(
+            Err(MatchFailure::NotFound { .. }) => Err(EditError::rejected(
                 Rejection::NoMatch,
                 format!("Auto-repair found no unambiguous whitespace match in `{path}`."),
             )),
@@ -851,6 +896,12 @@ impl EditAutoRepair {
             suggestions,
         })
     }
+}
+
+fn canonical_rel_path(raw: &str) -> String {
+    let trimmed = strip_leading_dot_slashes(raw);
+    RelativeResourcePath::parse(trimmed)
+        .map_or_else(|_| trimmed.to_owned(), |rel| rel.as_str().to_owned())
 }
 
 fn record_anchor_notes(

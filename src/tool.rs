@@ -191,7 +191,7 @@ fn resolve_tool_request(input: EditToolInput) -> Result<(EditInput, EditOptions,
                 )
             })?;
         let options = EditOptions {
-            mode: EditMode::Hashline,
+            mode: EditMode::Notebook,
             allow_fuzzy,
             fuzzy_threshold,
             auto_repair: input.auto_repair,
@@ -278,6 +278,12 @@ fn resolve_tool_request(input: EditToolInput) -> Result<(EditInput, EditOptions,
         )
     })?;
     let mode = input.mode.unwrap_or(EditMode::Hashline);
+    if mode == EditMode::Notebook {
+        return Err(SdkError::InvalidArgument(
+            "invalid edit arguments: `mode: \"notebook\"` cannot be used with `patch`; provide `notebook_edit` and `path` instead"
+                .into(),
+        ));
+    }
     let options = EditOptions {
         mode,
         allow_fuzzy,

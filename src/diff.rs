@@ -575,6 +575,35 @@ pub(crate) fn format_updated_hunks(
     (out, shown)
 }
 
+/// Map each 0-indexed line of `new_lf` to its originating 0-indexed line in `old_lf`
+/// (`None` for newly inserted/modified lines or lines beyond the bounded LCS budget).
+#[must_use]
+pub(crate) fn compute_line_origins(old_lf: &str, new_lf: &str) -> Vec<Option<usize>> {
+    let (old_lines, _) = split_lines(old_lf);
+    let (new_lines, _) = split_lines(new_lf);
+    if old_lf == new_lf {
+        return (0..new_lines.len()).map(Some).collect();
+    }
+    let ops = compute_diff_ops(&old_lines, &new_lines);
+    let mut origins = Vec::with_capacity(new_lines.len());
+    let mut old_idx = 0usize;
+    for op in ops {
+        match op {
+            DiffOp::Equal(_) => {
+                origins.push(Some(old_idx));
+                old_idx = old_idx.saturating_add(1);
+            }
+            DiffOp::Delete(_) => {
+                old_idx = old_idx.saturating_add(1);
+            }
+            DiffOp::Insert(_) => {
+                origins.push(None);
+            }
+        }
+    }
+    origins
+}
+
 fn compute_diff_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
     let prefix = old
         .iter()

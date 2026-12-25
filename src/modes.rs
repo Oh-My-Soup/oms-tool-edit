@@ -6,14 +6,13 @@
 //! with Wave 1 Hashline scripts.
 
 pub(crate) mod fuzzy;
-pub(crate) mod magic;
-pub(crate) mod patch;
-pub(crate) mod replace;
-pub(crate) mod sloppy;
+mod magic;
+mod patch;
+mod replace;
+mod sloppy;
 
 use serde::{Deserialize, Serialize};
 
-pub(crate) use self::magic::unwrap_heredoc_body;
 pub use self::{
     fuzzy::{DEFAULT_FUZZY_THRESHOLD, MIN_FUZZY_THRESHOLD, levenshtein_within, similarity_score},
     magic::{DetectedEditFormat, MagicDetection, detect_edit_format},
@@ -30,6 +29,7 @@ pub use self::{
         parse_sloppy_sections,
     },
 };
+pub(crate) use self::{magic::unwrap_heredoc_body, replace::apply_replace_edits_with_repair};
 use crate::diff::EditDiffPreviewOptions;
 
 /// Selectable edit mode supported by `oms-tool-edit`.
@@ -47,6 +47,8 @@ pub enum EditMode {
     Sloppy,
     /// Auto-detects `Hashline`, `Patch`, `Sloppy`, or `Replace` format cleanly and fails closed on ambiguity.
     Magic,
+    /// Structured Jupyter Notebook (`.ipynb`) cell edit operation (`notebook_edit`).
+    Notebook,
 }
 
 impl EditMode {
@@ -59,6 +61,7 @@ impl EditMode {
             Self::Patch => "patch",
             Self::Sloppy => "sloppy",
             Self::Magic => "magic",
+            Self::Notebook => "notebook",
         }
     }
 }

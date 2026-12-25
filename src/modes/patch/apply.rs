@@ -22,6 +22,14 @@ enum LastHunkLineKind {
     Add,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewHunkLine<'a> {
+    /// Preserve the exact matched line at `old_idx` from `orig_lines` untouched.
+    PreserveOld(usize),
+    /// Newly added line authored in the patch (`+...`).
+    Add(&'a str),
+}
+
 #[derive(Debug)]
 struct PlannedHunk {
     start_row: usize,
@@ -53,18 +61,21 @@ pub fn apply_unified_hunks(
     let mut planned: Vec<PlannedHunk> = Vec::with_capacity(hunks.len());
     let mut search_floor = 0usize;
 
+    let allow_fuzzy_effective = allow_fuzzy && threshold < 1.0;
+
     for (hunk_idx, hunk) in hunks.iter().enumerate() {
         let hunk_no = hunk_idx.saturating_add(1);
         let mut old_seq: Vec<&str> = Vec::new();
-        let mut new_seq: Vec<String> = Vec::new();
+        let mut new_template: Vec<NewHunkLine<'_>> = Vec::new();
         let mut last_kind: Option<LastHunkLineKind> = None;
         let mut override_trailing_nl: Option<bool> = None;
 
         for item in &hunk.lines {
             match item {
                 UnifiedHunkLine::Context(text) => {
+                    let old_idx = old_seq.len();
                     old_seq.push(text.as_str());
-                    new_seq.push(text.clone());
+                    new_template.push(NewHunkLine::PreserveOld(old_idx));
                     last_kind = Some(LastHunkLineKind::Context);
                 }
                 UnifiedHunkLine::Remove(text) => {
@@ -72,7 +83,7 @@ pub fn apply_unified_hunks(
                     last_kind = Some(LastHunkLineKind::Remove);
                 }
                 UnifiedHunkLine::Add(text) => {
-                    new_seq.push(text.clone());
+                    new_template.push(NewHunkLine::Add(text.as_str()));
                     last_kind = Some(LastHunkLineKind::Add);
                 }
                 UnifiedHunkLine::NoNewlineAtEof => match last_kind {
@@ -87,18 +98,31 @@ pub fn apply_unified_hunks(
             }
         }
 
-        if old_seq.is_empty() && new_seq.is_empty() {
+        if old_seq.is_empty() && new_template.is_empty() {
             continue;
         }
 
         // Pure insertion hunk (zero context/removed lines).
         if old_seq.is_empty() {
-            let insert_at =
-                resolve_pure_insert_row(&orig_lines, hunk, search_floor, path, hunk_no)?;
+            let insert_at = resolve_pure_insert_row(
+                &orig_lines,
+                hunk,
+                search_floor,
+                allow_fuzzy_effective,
+                path,
+                hunk_no,
+            )?;
+            let new_lines = new_template
+                .iter()
+                .filter_map(|entry| match entry {
+                    NewHunkLine::Add(text) => Some((*text).to_owned()),
+                    NewHunkLine::PreserveOld(_) => None,
+                })
+                .collect();
             planned.push(PlannedHunk {
                 start_row: insert_at,
                 old_len: 0,
-                new_lines: new_seq,
+                new_lines,
                 override_trailing_nl,
             });
             search_floor = insert_at;
@@ -112,7 +136,7 @@ pub fn apply_unified_hunks(
                 &orig_lines,
                 header_text,
                 search_floor,
-                allow_fuzzy && threshold < 1.0,
+                allow_fuzzy_effective,
             ) {
                 effective_floor = header_row;
             }
@@ -122,7 +146,7 @@ pub fn apply_unified_hunks(
             &orig_lines,
             lf_text,
             &old_seq,
-            &new_seq,
+            &new_template,
             hunk,
             effective_floor,
             allow_fuzzy,
@@ -208,6 +232,7 @@ fn resolve_pure_insert_row(
     orig_lines: &[&str],
     hunk: &UnifiedDiffHunk,
     search_floor: usize,
+    allow_fuzzy: bool,
     path: &str,
     hunk_no: usize,
 ) -> Result<usize, EditError> {
@@ -219,7 +244,7 @@ fn resolve_pure_insert_row(
         return Ok(row);
     }
     if let Some(ref header_text) = hunk.header {
-        if let Some(row) = find_header_anchor(orig_lines, header_text, search_floor, true) {
+        if let Some(row) = find_header_anchor(orig_lines, header_text, search_floor, allow_fuzzy) {
             return Ok(row.saturating_add(1).min(orig_lines.len()));
         }
         return Err(EditError::rejected(
@@ -279,7 +304,7 @@ fn locate_hunk_sequence(
     orig_lines: &[&str],
     lf_text: &str,
     old_seq: &[&str],
-    new_seq: &[String],
+    new_template: &[NewHunkLine<'_>],
     hunk: &UnifiedDiffHunk,
     search_floor: usize,
     allow_fuzzy: bool,
@@ -309,7 +334,13 @@ fn locate_hunk_sequence(
         slice == old_seq
     });
     if let Some(chosen) = pick_hunk_candidate(&exact_hits, hint_idx, hunk.end_of_file, max_start) {
-        return Ok((chosen, new_seq.to_vec()));
+        let actual_slice = orig_lines
+            .get(chosen..chosen.saturating_add(seq_len))
+            .unwrap_or(&[]);
+        return Ok((
+            chosen,
+            materialize_hunk_lines(old_seq, actual_slice, new_template, false),
+        ));
     }
     if exact_hits.len() > 1 {
         let lines: Vec<u32> = exact_hits.iter().map(|&idx| line_number(idx)).collect();
@@ -330,7 +361,13 @@ fn locate_hunk_sequence(
         if let Some(chosen) =
             pick_hunk_candidate(&full_exact, hint_idx, hunk.end_of_file, max_start)
         {
-            return Ok((chosen, new_seq.to_vec()));
+            let actual_slice = orig_lines
+                .get(chosen..chosen.saturating_add(seq_len))
+                .unwrap_or(&[]);
+            return Ok((
+                chosen,
+                materialize_hunk_lines(old_seq, actual_slice, new_template, false),
+            ));
         }
         if full_exact.len() > 1 {
             let lines: Vec<u32> = full_exact.iter().map(|&idx| line_number(idx)).collect();
@@ -368,7 +405,13 @@ fn locate_hunk_sequence(
         });
         if let Some(chosen) = pick_hunk_candidate(&trim_hits, hint_idx, hunk.end_of_file, max_start)
         {
-            return Ok((chosen, new_seq.to_vec()));
+            let actual_slice = orig_lines
+                .get(chosen..chosen.saturating_add(seq_len))
+                .unwrap_or(&[]);
+            return Ok((
+                chosen,
+                materialize_hunk_lines(old_seq, actual_slice, new_template, false),
+            ));
         }
         if trim_hits.len() > 1 {
             let lines: Vec<u32> = trim_hits.iter().map(|&idx| line_number(idx)).collect();
@@ -383,7 +426,7 @@ fn locate_hunk_sequence(
         }
     }
 
-    // Tier 3: whitespace/indentation normalized match (adjusts added lines' base indentation).
+    // Tier 3: whitespace/indentation normalized match (preserves context lines, aligns added lines).
     let use_whitespace_norm = threshold <= WHITESPACE_FUZZY_CONFIDENCE;
     let needle_joined = if use_whitespace_norm {
         let old_norm: Vec<String> = old_seq
@@ -401,8 +444,8 @@ fn locate_hunk_sequence(
             let actual_slice = orig_lines
                 .get(chosen..chosen.saturating_add(seq_len))
                 .unwrap_or(&[]);
-            let adjusted = align_hunk_indent(old_seq, actual_slice, new_seq);
-            return Ok((chosen, adjusted));
+            let materialized = materialize_hunk_lines(old_seq, actual_slice, new_template, true);
+            return Ok((chosen, materialized));
         }
         if norm_hits.len() > 1 {
             let lines: Vec<u32> = norm_hits.iter().map(|&idx| line_number(idx)).collect();
@@ -491,8 +534,9 @@ fn locate_hunk_sequence(
         let actual_slice = orig_lines
             .get(best_start..best_start.saturating_add(seq_len))
             .unwrap_or(&[]);
-        let adjusted = align_hunk_indent(old_seq, actual_slice, new_seq);
-        return Ok((best_start, adjusted));
+        let materialized =
+            materialize_hunk_lines(old_seq, actual_slice, new_template, use_whitespace_norm);
+        return Ok((best_start, materialized));
     }
 
     Err(EditError::rejected(
@@ -545,28 +589,44 @@ fn pick_hunk_candidate(
     None
 }
 
-fn align_hunk_indent(old_seq: &[&str], actual_slice: &[&str], new_seq: &[String]) -> Vec<String> {
-    let old_indent = old_seq
+fn materialize_hunk_lines(
+    old_seq: &[&str],
+    actual_slice: &[&str],
+    new_template: &[NewHunkLine<'_>],
+    align_added_indent: bool,
+) -> Vec<String> {
+    let indent_shift = if align_added_indent {
+        let old_indent = old_seq
+            .iter()
+            .find(|line| !line.trim().is_empty())
+            .map_or("", |line| leading_whitespace(line));
+        let actual_indent = actual_slice
+            .iter()
+            .find(|line| !line.trim().is_empty())
+            .map_or("", |line| leading_whitespace(line));
+        (old_indent != actual_indent).then_some((old_indent, actual_indent))
+    } else {
+        None
+    };
+
+    new_template
         .iter()
-        .find(|line| !line.trim().is_empty())
-        .map_or("", |line| leading_whitespace(line));
-    let actual_indent = actual_slice
-        .iter()
-        .find(|line| !line.trim().is_empty())
-        .map_or("", |line| leading_whitespace(line));
-    if old_indent == actual_indent {
-        return new_seq.to_vec();
-    }
-    new_seq
-        .iter()
-        .map(|line| {
-            if line.trim().is_empty() {
-                return line.clone();
-            }
-            if let Some(rest) = line.strip_prefix(old_indent) {
-                format!("{actual_indent}{rest}")
-            } else {
-                line.clone()
+        .map(|entry| match *entry {
+            NewHunkLine::PreserveOld(old_idx) => actual_slice
+                .get(old_idx)
+                .copied()
+                .or_else(|| old_seq.get(old_idx).copied())
+                .unwrap_or("")
+                .to_owned(),
+            NewHunkLine::Add(line) => {
+                if let Some((old_indent, actual_indent)) = indent_shift {
+                    if !line.trim().is_empty() {
+                        if let Some(rest) = line.strip_prefix(old_indent) {
+                            return format!("{actual_indent}{rest}");
+                        }
+                    }
+                }
+                line.to_owned()
             }
         })
         .collect()

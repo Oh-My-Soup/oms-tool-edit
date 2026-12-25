@@ -514,27 +514,32 @@ fn locate_sloppy_anchor(
         }
     }
 
-    // Multi-segment block with `…` gap(s): locate each segment via normalized matching, then
-    // pair each opening segment with its nearest valid closing sequence.
+    // Multi-segment block with `…` gap(s): locate every segment via normalized matching so an
+    // outer exact delimiter (e.g. column-0 `}`) can never shadow an indented closing segment,
+    // preferring relative-indentation-consistent chains before falling back to arbitrary normalized
+    // indentation, and preferring all-exact chains when present.
     let mut per_segment: Vec<Vec<(usize, usize)>> = Vec::with_capacity(segments.len());
     for seg in &segments {
-        let mut hits = match_segment_exact(orig_lines, seg);
-        if hits.is_empty() {
-            hits = match_segment_normalized(norm_lines, seg);
-        }
+        let hits = match_segment_normalized(norm_lines, seg);
         if hits.is_empty() {
             return Ok(Vec::new());
         }
         per_segment.push(hits);
     }
 
-    let mut spans = Vec::new();
+    let first_seg = segments.first().map_or(&[][..], Vec::as_slice);
+    let authored_base_indent = first_nonblank_segment_indent(first_seg);
+    let mut spans: Vec<(usize, usize, bool)> = Vec::new();
     let mut combinations = 0usize;
     let first_hits = per_segment.first().map_or(&[][..], Vec::as_slice);
+
     for &(open_start, open_end) in first_hits {
         if combinations >= MAX_GAP_COMBINATIONS {
-            if !allow_all && spans.len() > 1 {
-                return Ok(spans);
+            if !allow_all {
+                let finalized = finalize_gap_spans(spans);
+                if finalized.len() > 1 {
+                    return Ok(finalized);
+                }
             }
             return Err(EditError::rejected(
                 Rejection::InvalidInput,
@@ -543,12 +548,49 @@ fn locate_sloppy_anchor(
                 ),
             ));
         }
-        match find_nearest_chain_end(&per_segment, 1, open_end, &mut combinations) {
-            Ok(Some(best_end)) => spans.push((open_start, best_end)),
+
+        let open_exact = orig_lines.get(open_start..open_end) == Some(first_seg);
+        let matched_base_indent = orig_lines
+            .get(open_start..open_end)
+            .map_or("", first_nonblank_segment_indent);
+
+        let indent_ctx = RelativeIndentContext {
+            authored_base_indent,
+            matched_base_indent,
+        };
+        let chained = match find_nearest_chain_end(
+            orig_lines,
+            &segments,
+            &per_segment,
+            1,
+            open_end,
+            Some(indent_ctx),
+            &mut combinations,
+        ) {
+            Ok(Some(hit)) => Ok(Some(hit)),
+            Ok(None) => find_nearest_chain_end(
+                orig_lines,
+                &segments,
+                &per_segment,
+                1,
+                open_end,
+                None,
+                &mut combinations,
+            ),
+            Err(()) => Err(()),
+        };
+
+        match chained {
+            Ok(Some((best_end, tail_exact))) => {
+                spans.push((open_start, best_end, open_exact && tail_exact));
+            }
             Ok(None) => {}
             Err(()) => {
-                if !allow_all && spans.len() > 1 {
-                    return Ok(spans);
+                if !allow_all {
+                    let finalized = finalize_gap_spans(spans);
+                    if finalized.len() > 1 {
+                        return Ok(finalized);
+                    }
                 }
                 return Err(EditError::rejected(
                     Rejection::InvalidInput,
@@ -559,33 +601,105 @@ fn locate_sloppy_anchor(
             }
         }
     }
-    Ok(spans)
+    Ok(finalize_gap_spans(spans))
+}
+
+#[derive(Clone, Copy)]
+struct RelativeIndentContext<'a> {
+    authored_base_indent: &'a str,
+    matched_base_indent: &'a str,
+}
+
+fn finalize_gap_spans(spans: Vec<(usize, usize, bool)>) -> Vec<(usize, usize)> {
+    let has_exact = spans.iter().any(|&(_, _, is_exact)| is_exact);
+    if has_exact {
+        spans
+            .into_iter()
+            .filter_map(|(start, end, is_exact)| is_exact.then_some((start, end)))
+            .collect()
+    } else {
+        spans
+            .into_iter()
+            .map(|(start, end, _)| (start, end))
+            .collect()
+    }
+}
+
+fn first_nonblank_segment_indent<'a>(lines: &[&'a str]) -> &'a str {
+    lines
+        .iter()
+        .copied()
+        .find(|line| !line.trim().is_empty())
+        .map_or("", leading_whitespace)
+}
+
+fn segment_matches_relative_indent(
+    orig_lines: &[&str],
+    start: usize,
+    seg: &[&str],
+    ctx: RelativeIndentContext<'_>,
+) -> bool {
+    let Some(actual_slice) = orig_lines.get(start..start.saturating_add(seg.len())) else {
+        return false;
+    };
+    seg.iter()
+        .zip(actual_slice.iter())
+        .all(|(&seg_line, &actual_line)| {
+            if seg_line.trim().is_empty() {
+                return actual_line.trim().is_empty();
+            }
+            let seg_indent = leading_whitespace(seg_line);
+            let actual_indent = leading_whitespace(actual_line);
+            if seg_indent == ctx.authored_base_indent {
+                actual_indent == ctx.matched_base_indent
+            } else if let Some(extra) = seg_indent.strip_prefix(ctx.authored_base_indent) {
+                actual_indent.strip_prefix(ctx.matched_base_indent) == Some(extra)
+            } else if let Some(dedent) = ctx.authored_base_indent.strip_prefix(seg_indent) {
+                ctx.matched_base_indent.strip_suffix(dedent) == Some(actual_indent)
+            } else {
+                false
+            }
+        })
 }
 
 fn find_nearest_chain_end(
+    orig_lines: &[&str],
+    segments: &[Vec<&str>],
     per_segment: &[Vec<(usize, usize)>],
     seg_idx: usize,
     prev_end: usize,
+    indent_ctx: Option<RelativeIndentContext<'_>>,
     combinations: &mut usize,
-) -> Result<Option<usize>, ()> {
+) -> Result<Option<(usize, bool)>, ()> {
     let Some(hits) = per_segment.get(seg_idx) else {
-        return Ok(Some(prev_end));
+        return Ok(Some((prev_end, true)));
     };
-    for &(start, end) in hits {
+    let seg = segments.get(seg_idx).map_or(&[][..], Vec::as_slice);
+    let first_idx = hits.partition_point(|&(start, _)| start < prev_end);
+    for &(start, end) in hits.get(first_idx..).unwrap_or(&[]) {
         if *combinations >= MAX_GAP_COMBINATIONS {
             return Err(());
         }
-        if start < prev_end {
-            continue;
-        }
         *combinations = combinations.saturating_add(1);
-        if seg_idx.saturating_add(1) == per_segment.len() {
-            return Ok(Some(end));
+        if let Some(ctx) = indent_ctx {
+            if !segment_matches_relative_indent(orig_lines, start, seg, ctx) {
+                continue;
+            }
         }
-        if let Some(final_end) =
-            find_nearest_chain_end(per_segment, seg_idx.saturating_add(1), end, combinations)?
-        {
-            return Ok(Some(final_end));
+        let seg_exact = orig_lines.get(start..end) == Some(seg);
+        if seg_idx.saturating_add(1) == per_segment.len() {
+            return Ok(Some((end, seg_exact)));
+        }
+        if let Some((final_end, rest_exact)) = find_nearest_chain_end(
+            orig_lines,
+            segments,
+            per_segment,
+            seg_idx.saturating_add(1),
+            end,
+            indent_ctx,
+            combinations,
+        )? {
+            return Ok(Some((final_end, seg_exact && rest_exact)));
         }
     }
     Ok(None)
