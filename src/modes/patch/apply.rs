@@ -274,8 +274,17 @@ fn resolve_pure_insert_row(
         return Ok(orig_lines.len());
     }
     if let Some(old_start) = hunk.old_start {
-        let row = (old_start as usize).min(orig_lines.len());
-        return Ok(row);
+        if orig_lines.is_empty() {
+            return Ok(0);
+        }
+        // Nothing shows whether the line number is still right, and a stale one would put the lines
+        // in the wrong place without anyone noticing.
+        return Err(EditError::rejected(
+            Rejection::NoMatch,
+            format!(
+                "Hunk #{hunk_no} in `{path}` only adds lines after line {old_start}. Add unchanged lines around them, so that the place can be checked."
+            ),
+        ));
     }
     if let Some(ref header_text) = hunk.header {
         if let Some(row) = find_header_anchor(orig_lines, header_text, search_floor, allow_fuzzy) {

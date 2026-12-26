@@ -486,6 +486,38 @@ async fn patch_mode_refuses_ambiguous_hunk_and_rolls_back_on_partial_commit_fail
 }
 
 #[tokio::test]
+async fn patch_mode_refuses_diffs_that_do_not_show_the_current_file() {
+    const CHANGED: &str = "alpha\nchanged since the diff\n";
+    let insert_at_line = "--- a/a.txt\n+++ b/a.txt\n@@ -1,0 +2,1 @@\n+inserted\n";
+    let delete_old = "--- a/a.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-alpha\n-beta\n";
+    let delete_part = "--- a/a.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-alpha\n";
+    let store = EditStore::new();
+    let options = EditOptions::with_mode(EditMode::Patch);
+    let script = |content: &str| EditInput::Script {
+        content: content.to_owned(),
+        default_path: None,
+    };
+
+    for diff in [insert_at_line, delete_old, delete_part] {
+        let backend = ToctouMemoryBackend::new(&[("a.txt", CHANGED)]);
+        let error = apply_edit_transactional(&script(diff), &options, &backend, &store)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, PatchExecError::Edit(edit) if edit.kind == Rejection::NoMatch),
+            "{diff}"
+        );
+        assert_eq!(backend.text("a.txt").unwrap(), CHANGED, "{diff}");
+    }
+
+    let backend = ToctouMemoryBackend::new(&[("a.txt", "alpha\nbeta\n")]);
+    apply_edit_transactional(&script(delete_old), &options, &backend, &store)
+        .await
+        .unwrap();
+    assert_eq!(backend.text("a.txt"), None);
+}
+
+#[tokio::test]
 async fn sloppy_mode_replaces_whitespace_shifted_blocks_with_ellipsis_gap_and_refuses_ambiguity() {
     let ws = TempWorkspace::new("sloppy");
     let source = "\

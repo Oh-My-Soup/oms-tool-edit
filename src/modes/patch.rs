@@ -440,12 +440,13 @@ fn parse_standard_unified_diff(lines: &[&str]) -> Result<Vec<UnifiedFilePatch>, 
                 .ok_or_else(|| {
                     EditError::parse("Deleted file diff is missing `---` source path.")
                 })?;
+            let hunks = parse_hunk_lines(body, &path)?;
             entries.push(UnifiedFilePatch {
                 path,
                 op: UnifiedPatchOp::Delete,
                 move_to: None,
                 create_content: None,
-                hunks: Vec::new(),
+                hunks,
             });
             continue;
         }

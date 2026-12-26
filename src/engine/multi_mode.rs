@@ -29,8 +29,8 @@ use crate::{
     hash::file_hash,
     input::{SectionTag, parse_patch},
     modes::{
-        DetectedEditFormat, EditMode, EditOptions, ReplaceRequest, SloppySection, UnifiedFilePatch,
-        UnifiedPatchOp, apply_replace_edits_with_repair, apply_sloppy_operations,
+        DetectedEditFormat, EditMode, EditOptions, ReplaceRequest, SloppySection, UnifiedDiffHunk,
+        UnifiedFilePatch, UnifiedPatchOp, apply_replace_edits_with_repair, apply_sloppy_operations,
         apply_unified_hunks, detect_edit_format, parse_replace_script, parse_sloppy_sections,
         parse_unified_or_apply_patch, unwrap_heredoc_body,
     },
@@ -505,6 +505,7 @@ async fn stage_unified_patches(
             }
             UnifiedPatchOp::Delete => {
                 let loaded = load_utf8_file(&src, backend).await?;
+                check_deleted_content(&src, &loaded.original.lf_text, &entry.hunks)?;
                 budget.spend(loaded.original.bytes.len())?;
                 staged_files.push(StagedFile {
                     path: src,
@@ -590,6 +591,30 @@ async fn stage_unified_patches(
         files: staged_files,
         clipboard: store.start_clipboard_batch(),
     })
+}
+
+/// Refuse to delete a file that is not the one which the diff shows. A deletion without a diff has
+/// no hunks and says nothing about the content.
+fn check_deleted_content(
+    path: &RelativeResourcePath,
+    lf_text: &str,
+    hunks: &[UnifiedDiffHunk],
+) -> Result<(), EditError> {
+    if hunks.is_empty() {
+        return Ok(());
+    }
+
+    let (rest, _) = apply_unified_hunks(path.as_str(), lf_text, hunks, false, 1.0)?;
+    if rest.is_empty() {
+        return Ok(());
+    }
+    Err(EditError::rejected(
+        Rejection::NoMatch,
+        format!(
+            "The diff that deletes `{}` does not show all of its lines, so the file may have changed.",
+            path.as_str()
+        ),
+    ))
 }
 
 async fn stage_sloppy_sections(
