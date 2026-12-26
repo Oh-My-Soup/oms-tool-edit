@@ -33,6 +33,17 @@ pub(crate) struct BomStrip<'a> {
     pub text: &'a str,
 }
 
+/// Strip benign leading `./` prefixes from a relative path spelling without touching interior
+/// segments, parent traversals (`..`), leading `/`, or backslashes.
+#[must_use]
+pub(crate) fn strip_leading_dot_slashes(raw: &str) -> &str {
+    let mut rest = raw;
+    while let Some(stripped) = rest.strip_prefix("./") {
+        rest = stripped;
+    }
+    rest
+}
+
 /// Strip a leading UTF-8 BOM if present.
 #[must_use]
 pub(crate) fn strip_bom(content: &str) -> BomStrip<'_> {

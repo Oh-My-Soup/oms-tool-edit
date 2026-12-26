@@ -1,5 +1,7 @@
-//! `oms-tool-edit` — Pure-Rust, zero-unsafe Hashline anchored code editing tool (`edit`)
-//! for OMS v2 (`oms-next`).
+//! `oms-tool-edit` — Pure-Rust, zero-unsafe multi-mode code editing tool (`edit`)
+//! for OMS v2 (`oms-next`), anchored by the default Hashline engine alongside selectable
+//! `Replace`, `Patch`, `Sloppy`, and `Magic` modes, structural block resolution, bounded
+//! diff previews, deterministic auto-repair, and Jupyter `.ipynb` cell editing.
 //!
 //! # Security Architecture
 //! - `#![forbid(unsafe_code)]`
@@ -12,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod apply;
+mod auto_repair;
 mod block;
 mod budget;
 mod clipboard;
@@ -21,29 +24,55 @@ mod error;
 mod hash;
 mod input;
 mod listing;
-mod parser;
+mod modes;
+mod notebook;
 mod store;
 mod text;
-mod tokenizer;
 mod tool;
 mod types;
 
 use std::sync::Arc;
 
 pub use apply::apply_edits;
-pub use block::resolve_block_at;
-pub use diff::unified_diff;
+pub use auto_repair::{
+    AutoRepairConfig, AutoRepairOutcome, DEFAULT_MAX_LINE_DRIFT, EditAutoRepair,
+    MAX_ALLOWED_LINE_DRIFT, MAX_REPAIR_ANCHORS, RepairChangeKind, RepairEditNote,
+    RepairedReplacePair,
+};
+pub use block::{
+    EnclosingBlock, StructuralBlockKind, classify_block_kind, resolve_block_at,
+    resolve_enclosing_block_at,
+};
+pub use diff::{
+    DEFAULT_MAX_PREVIEW_BYTES, DEFAULT_MAX_PREVIEW_HUNKS, DEFAULT_MAX_PREVIEW_LINES, DiffLineKind,
+    DiffPreviewHunk, DiffPreviewLine, EditDiffPreview, EditDiffPreviewOptions,
+    build_edit_diff_preview, unified_diff,
+};
 pub use engine::{
-    BackendError, FileBackend, MAX_EDIT_FILE_BYTES, PatchExecError, PatchOutcome,
-    apply_patch_transactional,
+    BackendError, EditInput, FileBackend, MAX_EDIT_FILE_BYTES, PatchExecError, PatchOutcome,
+    apply_edit_transactional, apply_patch_transactional, edit_notebook_cell_transactional,
+    preview_edit_transactional,
 };
 pub use error::{EditError, Rejection};
 pub use hash::{Xxh32, file_hash, format_hashline_header, xxh32};
 pub use input::{Patch, PatchSection, parse_patch};
+pub use modes::{
+    DEFAULT_FUZZY_THRESHOLD, DetectedEditFormat, EditMode, EditOptions, MIN_FUZZY_THRESHOLD,
+    MagicDetection, ReplaceEdit, ReplaceMatchInfo, ReplaceRequest, ReplaceResult, SloppyAction,
+    SloppyOperation, SloppySection, UnifiedDiffHunk, UnifiedFilePatch, UnifiedHunkLine,
+    UnifiedPatchOp, apply_replace_edits, apply_sloppy_operations, apply_unified_hunks,
+    detect_edit_format, levenshtein_within, parse_replace_script, parse_sloppy_sections,
+    parse_unified_or_apply_patch, similarity_score,
+};
+pub use notebook::{
+    CellSelector, MAX_NOTEBOOK_CELLS, NotebookCellEditOp, NotebookCellEditResult, NotebookCellType,
+    edit_notebook_cell, is_notebook_path, join_notebook_source, split_notebook_source,
+    stringify_notebook_json,
+};
 use oms_contracts::{ContractSlot, TrustClass};
+pub use oms_sdk::hashline::ParsedSectionOps;
 use oms_sdk::{RpcToolServer, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
-pub use parser::ParsedSectionOps;
 pub use store::{Clipboard, EditStore, NOOP_HARD_LIMIT, Snapshot};
 pub use tool::{EDIT_TOOL_ID, HashlineEditTool};
 pub use types::{Anchor, ApplyResult, BlockMode, BlockSpan, Cursor, Edit, PasteTarget};

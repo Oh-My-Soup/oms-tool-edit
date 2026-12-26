@@ -15,12 +15,18 @@ mod code;
 mod indentation;
 mod language;
 mod markdown;
+mod structural;
 
+pub(crate) use self::structural::EnclosingHeaderResolver;
+pub use self::structural::{
+    EnclosingBlock, StructuralBlockKind, classify_block_kind, resolve_enclosing_block_at,
+};
 use self::{
     braces::resolve_brace_block,
     indentation::{resolve_python_block, resolve_yaml_block},
     language::Language,
     markdown::resolve_markdown_block,
+    structural::classify_lines_kind,
 };
 use crate::{
     error::{EditError, Rejection},
@@ -92,8 +98,12 @@ pub fn resolve_block_at(
         ));
     }
 
-    match resolve_from(&lines, idx, Language::of_path(path)) {
-        Ok(span) if span.end > span.start => Ok(span),
+    let language = Language::of_path(path);
+    match resolve_from(&lines, idx, language) {
+        Ok(mut span) if span.end > span.start => {
+            span.kind = classify_lines_kind(&lines, span, language).as_str();
+            Ok(span)
+        }
         Ok(span) => Err(EditError::rejected(
             Rejection::UnresolvedBlock,
             format!(
